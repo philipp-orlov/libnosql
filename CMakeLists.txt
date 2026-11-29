@@ -24,6 +24,13 @@ option(NOSQL_PREFIX_KEYS_DEFAULT
 # layer (libsql does) switches off what it does not use: less code to build,
 # patch and audit, and no parsers of segment or archive files from disk.
 option(NOSQL_WITH_BLOB "Build the tar-backed blob storage" ON)
+# Install rules and the exported targets: on when libnosql is the project built, off when another project adds it with
+# add_subdirectory (its sibling libraries are not installed then, and the export set could not name them).
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    option(NOSQL_INSTALL "Generate the install rules" ON)
+else()
+    option(NOSQL_INSTALL "Generate the install rules" OFF)
+endif()
 option(NOSQL_WITH_MQ "Build the message queue (needs NOSQL_WITH_BLOB)" ON)
 option(NOSQL_WITH_REPLICATION "Build change shipping and replication (ship log, bundles)" ON)
 if(NOSQL_WITH_MQ AND NOT NOSQL_WITH_BLOB)
@@ -192,14 +199,16 @@ if(NOSQL_BUILD_FUZZERS)
     add_subdirectory(fuzz)
 endif()
 
-install(TARGETS nosql EXPORT nosql-targets
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY include/nosql DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    PATTERN "internal" EXCLUDE
-    PATTERN "nosql_c.h" EXCLUDE)
-install(EXPORT nosql-targets NAMESPACE nosql:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nosql)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/nosqlConfig.cmake
-          ${CMAKE_CURRENT_BINARY_DIR}/nosqlConfigVersion.cmake
-      DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nosql)
+if(NOSQL_INSTALL)
+    install(TARGETS nosql EXPORT nosql-targets
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY include/nosql DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        PATTERN "internal" EXCLUDE
+        PATTERN "nosql_c.h" EXCLUDE)
+    install(EXPORT nosql-targets NAMESPACE nosql:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nosql)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/nosqlConfig.cmake
+              ${CMAKE_CURRENT_BINARY_DIR}/nosqlConfigVersion.cmake
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nosql)
+endif()
