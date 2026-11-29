@@ -455,6 +455,20 @@ std::uint64_t Txn::id() const
     return impl_->txnid;
 }
 
+bool Txn::isLatest() const
+{
+    if (!impl_ || impl_->finished)
+        throw Error(ErrorCode::BadTransaction, "transaction is not usable");
+    if (!impl_->readOnly)
+        return true;
+    if (impl_->readerSlot < 0)
+        return false;
+    // The slot names the published snapshot this reader pinned (Env::readTxn); a commit publishes another word.
+    EnvImpl* e = impl_->env;
+    const std::uint64_t pinned = e->readerSlots[impl_->readerSlot].pin.load(std::memory_order_seq_cst);
+    return pinned > 1 && pinned == e->pubWord.load(std::memory_order_seq_cst);
+}
+
 void Txn::commit()
 {
     if (!impl_)
