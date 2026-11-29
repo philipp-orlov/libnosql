@@ -393,6 +393,11 @@ public:
     explicit operator bool() const noexcept { return valid(); }
     bool isReadOnly() const;
     std::uint64_t id() const;
+    /// For a read transaction: true while its snapshot is the newest one this environment has published, that is,
+    /// while a read transaction begun now would see the same data. Costs two atomic loads. A caller that runs many
+    /// short reads keeps one transaction and begins another only when this turns false. False when it cannot tell
+    /// (a reader the environment had no free slot for); always true for a write transaction.
+    bool isLatest() const;
 
     /// Open (and optionally create) a named sub-database. `name` empty or
     /// omitted selects the unnamed main tree.

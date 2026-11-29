@@ -547,3 +547,32 @@ int main()
 {
     return tst::runAll("mvcc");
 }
+
+TEST(aReaderKnowsWhileItsSnapshotIsTheNewest)
+{
+    tst::Scratch s("mvcc");
+    Env e = Env::configure().open(s.file());
+    e.write([](Txn& t) { t.mainDb().put("v", "first"); });
+
+    Txn reader = e.readTxn();
+    CHECK(reader.isLatest());
+    {
+        Txn other = e.readTxn();  // a second reader of the same snapshot
+        CHECK(other.isLatest());
+        CHECK(reader.isLatest());
+    }
+    Txn writer = e.writeTxn();
+    CHECK(writer.isLatest());  // a writer always is
+    writer.mainDb().put("v", "second");
+    CHECK(reader.isLatest());  // not committed yet
+    writer.commit();
+    CHECK(!reader.isLatest());
+    CHECK_EQ(reader.mainDb().at("v").string(), std::string("first"));
+    reader.abort();
+
+    Txn next = e.readTxn();
+    CHECK(next.isLatest());
+    CHECK_EQ(next.mainDb().at("v").string(), std::string("second"));
+    e.write([](Txn& t) { t.mainDb().put("w", "x"); });
+    CHECK(!next.isLatest());
+}
