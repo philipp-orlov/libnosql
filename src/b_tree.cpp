@@ -1370,6 +1370,26 @@ bool treeSearch(CursorImpl& c, Slice key, bool* exact)
         if ((key.size() != 4 && key.size() != 8) || (width && key.size() != width))
             throw Error(ErrorCode::InvalidArgument, "integer key width differs from the tree");
     }
+    // The right edge as the last put left it (DbSlot::edgePath), when the key belongs past its last key.
+    const DbSlot& slot = c.txn->dbs[c.dbi];
+    if (slot.edgeDepth && slot.edgeOwner == c.txn && slot.edgeEpoch == c.txn->dirty.epoch() && slot.edgeRoot == tr.root) {
+        const int top = slot.edgeDepth - 1;
+        const Page* leaf = slot.edgePath[top];
+        bool edge = !(leaf->flags & P_SHARED) && leaf->nkeys != 0 &&
+                    compareKeys(cmp, checkedLeafKey(leaf, leaf->nkeys - 1u, nodeTop(leaf, c.txn->pageSize())), key) < 0;
+        for (int i = 0; edge && i < top; ++i)
+            edge = slot.edgePath[i]->nkeys != 0;
+        if (edge) {
+            for (int i = 0; i < top; ++i) {
+                c.pg[i] = slot.edgePath[i];
+                c.idx[i] = std::uint16_t(slot.edgePath[i]->nkeys - 1u);
+            }
+            c.pg[top] = slot.edgePath[top];
+            c.idx[top] = leaf->nkeys;
+            c.top = top;
+            return true;
+        }
+    }
     c.top = 0;
     c.pg[0] = c.txn->getPage(tr.root);
     descendTo(c, key, cmp, exact, Bounds{}, c.txn->dbs[c.dbi].edgeHint != 0);
@@ -1740,12 +1760,14 @@ bool treePut(CursorImpl& c, Slice key, Slice value, PutMode mode, WritableSlice*
         return false;
     if (!exact && mode == PutMode::UpdateOnly)
         return false;
+    bool atEdge = false;
     if (!exact) {
         // Where it lands says how the next put should search: at the right end, the edge first.
         bool rightmost = c.top < 0 || c.idx[c.top] == c.pg[c.top]->nkeys;
         for (int i = 0; rightmost && i < c.top; ++i)
             rightmost = c.idx[i] + 1u == c.pg[i]->nkeys;
         c.txn->dbs[c.dbi].edgeHint = rightmost ? 1 : 0;
+        atEdge = rightmost;
     }
     if (mode == PutMode::Append && !exact) {
         // The key has to belong past the end of the right-most leaf, which means
@@ -1873,6 +1895,28 @@ bool treePut(CursorImpl& c, Slice key, Slice value, PutMode mode, WritableSlice*
             std::memcpy(payload, ne.pay, ne.paylen);
         else
             std::memset(payload, 0, ne.paylen);
+        // The path of a put at the right end, kept for the next one (see DbSlot::edgePath). Every page of it must be
+        // this transaction's own dirty page, at the address its table has.
+        DbSlot& slot = t->dbs[c.dbi];
+        if (atEdge && c.top >= 0 && unsigned(c.top) < DbSlot::kEdgeLevels) {
+            if (slot.edgeDepth != c.top + 1 || slot.edgeOwner != t || slot.edgeEpoch != t->dirty.epoch() ||
+                slot.edgePath[c.top] != p || slot.edgeRoot != tr.root) {
+                bool own = true;
+                for (int i = 0; own && i <= c.top; ++i)
+                    own = t->dirty.find(c.pg[i]->pgno) == c.pg[i];
+                slot.edgeDepth = 0;
+                if (own) {
+                    for (int i = 0; i <= c.top; ++i)
+                        slot.edgePath[i] = c.pg[i];
+                    slot.edgeOwner = t;
+                    slot.edgeEpoch = t->dirty.epoch();
+                    slot.edgeRoot = tr.root;
+                    slot.edgeDepth = std::uint8_t(c.top + 1);
+                }
+            }
+        } else {
+            slot.edgeDepth = 0;
+        }
     } else {
         if (!relaysOut(tr, p) || !relayoutPage(c, c.top, at, ne))
             splitPage(c, c.top, at, ne);

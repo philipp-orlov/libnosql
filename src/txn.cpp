@@ -163,6 +163,7 @@ void TxnImpl::loadSnapshot(const Meta& snapshot, std::shared_ptr<MappedRegion> m
     for (DbSlot& slot : dbs) {
         slot.name.clear();
         slot.dirty = 0;
+        slot.edgeDepth = 0;
     }
     dbs[kFreeDbi].tree = meta.freeTree;
     dbs[kMainDbi].tree = meta.mainTree;
