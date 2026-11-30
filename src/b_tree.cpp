@@ -1347,7 +1347,7 @@ Slice leafValueOverflow(TxnImpl* t, const Page* p, unsigned i)
 namespace {
 /// Descends from c.pg[c.top], a page `key` belongs under, to the leaf slot
 /// where `key` is or would be.
-void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b = {});
+void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b = {}, bool edge = false);
 }  // namespace
 
 bool treeSearch(CursorImpl& c, Slice key, bool* exact)
@@ -1366,13 +1366,13 @@ bool treeSearch(CursorImpl& c, Slice key, bool* exact)
     }
     c.top = 0;
     c.pg[0] = c.txn->getPage(tr.root);
-    descendTo(c, key, cmp, exact);
+    descendTo(c, key, cmp, exact, Bounds{}, c.txn->dbs[c.dbi].edgeHint != 0);
     return true;
 }
 
 namespace {
 
-void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b)
+void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b, bool edge)
 {
     // A cursor whose guesses keep landing far off searches by halves for a
     // while: bounds are not passed down, so no page interpolates.
@@ -1384,7 +1384,15 @@ void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b)
         if (p->nkeys == 0)
             throw Error(ErrorCode::Corrupted, "empty branch page");
         const std::size_t ps = c.txn->pageSize();
-        const unsigned i = guess ? branchSearchIn(p, key, cmp, b, ps) : branchSearch(p, key, cmp, ps);
+        // The right edge first (keys put in ascending order): the last child is the search's answer exactly when the
+        // last separator is not above the key. Pages with shared bytes, and a key left of the edge, search as before.
+        unsigned i;
+        if (edge && !(p->flags & P_SHARED) && (p->nkeys == 1 || cmp(checkedBranchKey(p, p->nkeys - 1u, nodeTop(p, ps)), key) <= 0)) {
+            i = p->nkeys - 1u;
+        } else {
+            edge = false;
+            i = guess ? branchSearchIn(p, key, cmp, b, ps) : branchSearch(p, key, cmp, ps);
+        }
         c.idx[c.top] = std::uint16_t(i);
         if (c.top + 1 >= kMaxDepth)
             throw Error(ErrorCode::Corrupted, "b-tree exceeded maximum depth");
@@ -1401,6 +1409,16 @@ void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b)
         }
         c.pg[c.top + 1] = c.txn->getPage(checkedChild(p, i, ps));
         ++c.top;
+    }
+    if (edge) {
+        // Past the leaf's last key: its end (the lower bound a search would find).
+        const Page* leaf = c.pg[c.top];
+        if (!(leaf->flags & P_SHARED) &&
+            (leaf->nkeys == 0 || cmp(checkedLeafKey(leaf, leaf->nkeys - 1u, nodeTop(leaf, c.txn->pageSize())), key) < 0)) {
+            *exact = false;
+            c.idx[c.top] = leaf->nkeys;
+            return;
+        }
     }
     if (!guess) {
         c.idx[c.top] = std::uint16_t(leafLowerBound(c.pg[c.top], key, cmp, exact, c.txn->pageSize()));
@@ -1708,6 +1726,13 @@ bool treePut(CursorImpl& c, Slice key, Slice value, PutMode mode, WritableSlice*
         return false;
     if (!exact && mode == PutMode::UpdateOnly)
         return false;
+    if (!exact) {
+        // Where it lands says how the next put should search: at the right end, the edge first.
+        bool rightmost = c.top < 0 || c.idx[c.top] == c.pg[c.top]->nkeys;
+        for (int i = 0; rightmost && i < c.top; ++i)
+            rightmost = c.idx[i] + 1u == c.pg[i]->nkeys;
+        c.txn->dbs[c.dbi].edgeHint = rightmost ? 1 : 0;
+    }
     if (mode == PutMode::Append && !exact) {
         // The key has to belong past the end of the right-most leaf, which means
         // the descent followed the right edge of every branch page and then ran
