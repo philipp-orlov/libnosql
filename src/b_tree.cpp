@@ -1348,6 +1348,12 @@ namespace {
 /// Descends from c.pg[c.top], a page `key` belongs under, to the leaf slot
 /// where `key` is or would be.
 void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b = {}, bool edge = false);
+
+/// `cmp(a, b)`, with the usual comparator in line.
+inline int compareKeys(CompareFn cmp, Slice a, Slice b) noexcept
+{
+    return cmp == &cmpLexicographic ? a.compare(b) : cmp(a, b);
+}
 }  // namespace
 
 bool treeSearch(CursorImpl& c, Slice key, bool* exact)
@@ -1387,8 +1393,16 @@ void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b, b
         // The right edge first (keys put in ascending order): the last child is the search's answer exactly when the
         // last separator is not above the key. Pages with shared bytes, and a key left of the edge, search as before.
         unsigned i;
-        if (edge && !(p->flags & P_SHARED) && (p->nkeys == 1 || cmp(checkedBranchKey(p, p->nkeys - 1u, nodeTop(p, ps)), key) <= 0)) {
+        if (edge && !(p->flags & P_SHARED) &&
+            (p->nkeys == 1 || compareKeys(cmp, checkedBranchKey(p, p->nkeys - 1u, nodeTop(p, ps)), key) <= 0)) {
             i = p->nkeys - 1u;
+            // No bounds on the edge: only the search by guesses at the leaf reads them, and the edge skips it.
+            if (c.top + 1 >= kMaxDepth)
+                throw Error(ErrorCode::Corrupted, "b-tree exceeded maximum depth");
+            c.idx[c.top] = std::uint16_t(i);
+            c.pg[c.top + 1] = c.txn->getPage(checkedChild(p, i, ps));
+            ++c.top;
+            continue;
         } else {
             edge = false;
             i = guess ? branchSearchIn(p, key, cmp, b, ps) : branchSearch(p, key, cmp, ps);
@@ -1414,7 +1428,7 @@ void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b, b
         // Past the leaf's last key: its end (the lower bound a search would find).
         const Page* leaf = c.pg[c.top];
         if (!(leaf->flags & P_SHARED) &&
-            (leaf->nkeys == 0 || cmp(checkedLeafKey(leaf, leaf->nkeys - 1u, nodeTop(leaf, c.txn->pageSize())), key) < 0)) {
+            (leaf->nkeys == 0 || compareKeys(cmp, checkedLeafKey(leaf, leaf->nkeys - 1u, nodeTop(leaf, c.txn->pageSize())), key) < 0)) {
             *exact = false;
             c.idx[c.top] = leaf->nkeys;
             return;
