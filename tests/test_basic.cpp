@@ -261,3 +261,48 @@ TEST(failedPutMakesTheTransactionUncommittable)
         checkIntegrity(t);
     });
 }
+
+TEST(ascendingPutsSearchTheRightEdgeAndKeepOrder)
+{
+    // Puts in ascending order take the right edge of the tree first (DbSlot::edgeHint); keys below the edge, deletes
+    // and gets in between must still land where a full search puts them.
+    tst::Scratch s("basic");
+    Env e = Env::configure().open(s.file());
+    auto key = [](unsigned i) {
+        char k[16];
+        std::snprintf(k, sizeof k, "%08u", i);
+        return std::string(k);
+    };
+    std::map<std::string, std::string> model;
+    e.write([&](Txn& t) {
+        auto d = t.mainDb();
+        for (unsigned i = 0; i < 30000; i += 2) {
+            CHECK(d.put(key(i), "v" + key(i)));
+            model[key(i)] = "v" + key(i);
+            if (i % 997 == 0) {
+                // Between ascending runs: one below the edge, one get, one delete.
+                const std::string low = key(i / 2 + 1);
+                d.put(low, "low");
+                model[low] = "low";
+                CHECK_EQ(d.at(key(i)).string(), "v" + key(i));
+                const std::string gone = key(i / 3 * 2);
+                if (model.count(gone)) {
+                    d.erase(gone);
+                    model.erase(gone);
+                }
+            }
+        }
+    });
+    e.read([&](Txn& t) {
+        auto d = t.mainDb();
+        CHECK_EQ(d.count(), std::uint64_t(model.size()));
+        auto it = model.begin();
+        for (auto [k, v] : d.all()) {
+            CHECK(it != model.end());
+            CHECK_EQ(k.string(), it->first);
+            CHECK_EQ(v.string(), it->second);
+            ++it;
+        }
+        CHECK(it == model.end());
+    });
+}

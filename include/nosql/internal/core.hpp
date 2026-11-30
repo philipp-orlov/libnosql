@@ -114,6 +114,9 @@ struct DbSlot
     std::string name;
     std::uint8_t dirty = 0;   ///< the root record needs writing back at commit
     std::uint8_t loaded = 0;  ///< materialised in this transaction
+    /// The last put landed past the last key of the tree: the next search tries the right edge first (one compare a
+    /// level, each checked against the page; a hint, never trusted, and not stored).
+    std::uint8_t edgeHint = 0;
 };
 
 struct EnvImpl
