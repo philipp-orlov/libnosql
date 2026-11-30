@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#include <map>
+#include <string>
 #include <vector>
 
 #include "nosql/nosql.hpp"
@@ -156,6 +158,75 @@ TEST(abortedChildPagesAreReusable)
     // Repeatedly throwing away the same work must not grow the file without
     // bound; a little slack covers the free-list bookkeeping itself.
     CHECK(after < before + 220);
+}
+
+/// Puts at the right end keep the path of the edge between them (DbSlot::edgePath). A nested transaction that
+/// commits or aborts, erases at the edge and a second tree in between must each leave the next put where a full
+/// search puts it.
+TEST(ascendingPutsAroundNestedTransactions)
+{
+    tst::Scratch s("nested-edge");
+    Env e = Env::configure().pageSize(1024).open(s.file());
+    std::map<std::string, std::string> model;
+    unsigned next = 0;
+    auto key = [](unsigned i) { return tst::keyOf(i); };
+    e.write([&](Txn& t) {
+        Db d = t.mainDb();
+        Db other = t.db("other", DbFlags::Create);
+        auto run = [&](Db db, unsigned n) {
+            for (unsigned i = 0; i < n; ++i, ++next) {
+                db.put(key(next), "v" + std::to_string(next));
+                model[key(next)] = "v" + std::to_string(next);
+            }
+        };
+        for (int round = 0; round < 40; ++round) {
+            run(d, 37);
+            {
+                // A child that commits: its pages replace the parent's.
+                Txn n = t.nested();
+                run(n.mainDb(), 23);
+                n.commit();
+            }
+            run(d, 5);
+            {
+                // A child that aborts: its puts are gone, the parent's edge is as before.
+                Txn n = t.nested();
+                Db nd = n.mainDb();
+                for (unsigned i = 0; i < 29; ++i)
+                    nd.put(key(next + i), "gone");
+                n.abort();
+            }
+            run(d, 11);
+            // The last keys go, then come back; a key below the edge; puts to another tree.
+            for (unsigned i = 1; i <= 3; ++i) {
+                d.erase(key(next - i));
+                model.erase(key(next - i));
+            }
+            next -= 3;
+            run(d, 4);
+            d.put(key(next / 2), "mid");
+            model[key(next / 2)] = "mid";
+            for (unsigned i = 0; i < 9; ++i)
+                other.put(key(round * 100 + i), "o");
+            if (round % 8 == 7)
+                checkIntegrity(t);
+        }
+        checkIntegrity(t);
+    });
+    e.read([&](Txn& t) {
+        Db d = t.mainDb();
+        CHECK_EQ(d.count(), std::uint64_t(model.size()));
+        auto it = model.begin();
+        for (auto [k, v] : d.all()) {
+            CHECK(it != model.end());
+            CHECK_EQ(k.string(), it->first);
+            CHECK_EQ(v.string(), it->second);
+            ++it;
+        }
+        CHECK(it == model.end());
+        CHECK_EQ(t.db("other").count(), std::uint64_t(40 * 9));
+        checkIntegrity(t);
+    });
 }
 
 int main()

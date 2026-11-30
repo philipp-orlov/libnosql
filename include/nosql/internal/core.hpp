@@ -117,6 +117,16 @@ struct DbSlot
     /// The last put landed past the last key of the tree: the next search tries the right edge first (one compare a
     /// level, each checked against the page; a hint, never trusted, and not stored).
     std::uint8_t edgeHint = 0;
+    /// The pages down the right edge, as the last put at the end found them, all dirty pages of `edgeOwner`. Good
+    /// while that transaction's dirty table has the count `edgeEpoch`: no page of it was made, copied, freed or
+    /// moved since, so no page of the path changed its place in the tree. A put past the last key then starts at the
+    /// leaf. Trees deeper than kEdgeLevels search as before.
+    static constexpr unsigned kEdgeLevels = 6;
+    Page* edgePath[kEdgeLevels] = {};
+    const TxnImpl* edgeOwner = nullptr;
+    std::uint64_t edgeEpoch = 0;
+    PageNo edgeRoot = 0;
+    std::uint8_t edgeDepth = 0;  ///< levels in edgePath; 0: none
 };
 
 struct EnvImpl

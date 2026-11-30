@@ -60,8 +60,13 @@ public:
         }
     }
 
+    /// Counts the changes of what the table holds: equal counts mean the same pages at the same addresses (what a
+    /// cached page pointer needs to stay good). Never reset.
+    std::uint64_t epoch() const noexcept { return epoch_; }
+
     void set(PageNo key, Page* val)
     {
+        ++epoch_;
         if (slots_.empty())
             grow(kInitial);
         std::size_t i = home(key);
@@ -100,6 +105,7 @@ public:
                 return false;
             i = (i + 1) & mask_;
         }
+        ++epoch_;
         // Backward shift: pull up any later entry whose ideal slot is at or
         // before the hole, so no probe run is ever broken by the removal. Every
         // slot an entry is pulled into stays occupied; only the final hole
@@ -166,6 +172,7 @@ public:
     {
         if (size_ == 0)
             return;
+        ++epoch_;
         for (std::size_t sw = 0; sw < summary_.size(); ++sw) {
             std::uint64_t words = summary_[sw];
             while (words) {
@@ -193,9 +200,11 @@ public:
         mask_ = 0;
         shift_ = 64;
         size_ = 0;
+        ++epoch_;
     }
 
 private:
+    std::uint64_t epoch_ = 0;
     static constexpr PageNo kEmpty = kInvalidPage;
     static constexpr std::size_t kInitial = 64;
 
