@@ -799,7 +799,10 @@ Cursor Db::cursor() const
     CursorImpl* c = cursorPool().take();
     c->txn = t;
     c->keepalive = txn_;  // the cursor may outlive every other handle
-    c->envKeep = env_;
+    // The store too, unless the transaction object holds it itself (a reader's does, for its whole life): then the
+    // reference above is enough, and a cursor costs two atomic counts less.
+    if (!t->envKeep)
+        c->envKeep = env_;
     c->dbi = dbi_;
     c->track = true;
     c->seqSeen = t->root()->seq;
@@ -869,7 +872,7 @@ Db Cursor::db() const
 {
     if (!impl_)
         throw Error(ErrorCode::BadTransaction, "cursor is not attached");
-    return nosql::Db(impl_->envKeep, impl_->keepalive, impl_->dbi);
+    return nosql::Db(impl_->envKeep ? impl_->envKeep : impl_->keepalive->envKeep, impl_->keepalive, impl_->dbi);
 }
 
 bool Cursor::valid() const
