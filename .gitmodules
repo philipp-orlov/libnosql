@@ -1,0 +1,3 @@
+[submodule "deps/libcore"]
+	path = deps/libcore
+	url = ../libcore

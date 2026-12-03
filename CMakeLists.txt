@@ -44,19 +44,22 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-# libcore supplies libbase (XXH3-64): a sibling checkout by default, ignored when the including project already
-# provides the target.
-set(NOSQL_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libcore" CACHE PATH "Path to a libcore checkout")
+# libcore supplies libbase (XXH3-64): the git submodule in deps/ by default, ignored when the including project
+# already provides the target.
+set(NOSQL_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libcore" CACHE PATH "Source directory of libcore")
 # The C interface is a shared library, so everything linked into it, libcore included, must be
 # position independent. Set before libcore's targets are created.
 if(NOSQL_BUILD_C_API)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
-# An installed libcore wins; otherwise the sibling checkout is built and installed with libnosql.
+# An installed libcore wins; otherwise the one in NOSQL_LIBCORE_DIR is built and installed with libnosql.
 if(NOT TARGET core::base)
     find_package(libcore CONFIG QUIET)
 endif()
 if(NOT TARGET core::base)
+    if(NOT EXISTS "${NOSQL_LIBCORE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "${NOSQL_LIBCORE_DIR} is empty. Run: git submodule update --init")
+    endif()
     set(CORE_BUILD_TESTS OFF CACHE BOOL "")
     set(CORE_INSTALL ON CACHE BOOL "Install libcore with libnosql" FORCE)
     set(CORE_INSTALL_COMPONENTS "base;sys" CACHE STRING "libcore components to install")
