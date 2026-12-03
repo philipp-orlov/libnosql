@@ -10,6 +10,7 @@ function(run)
 endfunction()
 run(${CMAKE_COMMAND} --install "${BUILD_DIR}" --prefix "${WORK_DIR}/prefix")
 run(${CMAKE_COMMAND} -S "${SOURCE_DIR}/tests/InstalledConsumer" -B "${WORK_DIR}/consumer"
-    "-DCMAKE_PREFIX_PATH=${WORK_DIR}/prefix" "-DCMAKE_BUILD_TYPE=Release")
-run(${CMAKE_COMMAND} --build "${WORK_DIR}/consumer")
+    "-DCMAKE_PREFIX_PATH=${WORK_DIR}/prefix" "-DCMAKE_BUILD_TYPE=Release"
+    "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=${WORK_DIR}/consumer")  # Visual Studio: the same path as the others
+run(${CMAKE_COMMAND} --build "${WORK_DIR}/consumer" --config Release)
 run("${WORK_DIR}/consumer/consumer")

@@ -7,7 +7,9 @@
 #include <random>
 #include <thread>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <vector>
 
 #include "nosql/inspect.hpp"

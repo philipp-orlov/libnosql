@@ -221,7 +221,7 @@ TEST(checkFindsADamagedPage)
         victim = pg;
     }
     {
-        std::FILE* f = std::fopen(s.file().c_str(), "r+b");
+        std::FILE* f = std::fopen(s.file().string().c_str(), "r+b");
         CHECK(f != nullptr);
         std::fseek(f, long(victim * 1024 + 700), SEEK_SET);  // inside the page, below its hash
         const unsigned char junk[4] = {0xde, 0xad, 0xbe, 0xef};

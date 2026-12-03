@@ -676,7 +676,11 @@ TEST(bundleAcrossAShrinkApplies)
     const auto big = fs::file_size(store);
     const auto released = e.shrink();
     std::printf("    shrink released %llu of %llu bytes\n", (unsigned long long)released, (unsigned long long)big);
+#ifdef _WIN32
+    CHECK_EQ(released, 0u);  // a mapped file cannot be cut on Windows
+#else
     CHECK(released > 0);
+#endif
 
     CHECK(ShipLog(ship).extract(at, bundle) == ShipStatus::Ok);
     CHECK_EQ(applyBundle(replica, bundle), checkpointOf(store));
