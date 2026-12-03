@@ -53,6 +53,9 @@ store.read([](nosql::Txn& t) {
 
 ## Building
 
+libcore is a git submodule in `deps/`. Run `git submodule update --init` after the clone. An installed libcore wins
+over it. To build against another checkout, set `NOSQL_LIBCORE_DIR`.
+
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 4
