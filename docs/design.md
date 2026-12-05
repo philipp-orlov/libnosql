@@ -663,9 +663,12 @@ It does not depend on public named handles already being open.
 
 `Env::configure().cacheReadChecksums()` enables an environment-wide cache of
 verified page numbers (`internal/validation_cache.hpp`). A successful check by a
-read transaction sets the page's bit; the writer clears the bits of every page it
-writes before publishing the meta that makes them visible, which is exact because
-no live snapshot can reference a page the writer is allowed to recycle. Relaxed
+read transaction sets the page's bit. Before the writer publishes the meta that makes a page
+visible, it clears the bit of the old bytes and sets it for the bytes it sealed. This is exact
+because no live snapshot can reference a page the writer is allowed to recycle. The process made
+the new bytes and their checksum together, so a first read does not hash them again; damage after
+the write is found at the next `revalidateAfter()` reset, as on any checked page. This saves one
+hash for each page of a commit: 8% of a one-put commit. Relaxed
 atomics suffice: the writer's clears are ordered before the meta publication by
 the environment mutex every transaction takes to read the meta. The bitmap is
 sized for `maxSize` and capped at 4 MiB; higher page numbers verify on every
@@ -799,6 +802,37 @@ includes key formatting in its lookup loop. The example targets are named
 `example_<name>` but the binaries are plain `bench`, `baseline`, `mq` and so on.
 Record compiler, filesystem, CPU,
 storage, cache state and repetitions before drawing comparative conclusions.
+
+### Read path and small commits, 2026-12-05
+
+Measured on a Cortex-X925 core (`taskset -c 16`), GCC 13.3, Release, `bench_kv --entries 500000`
+(100-byte values, 4 KiB pages, `--sync none`), median of 3 repetitions, ns for each operation:
+
+| workload | before | after | before, `--cache` | after, `--cache` |
+|---|---:|---:|---:|---:|
+| get random (1 txn) | 1,090 | 1,015 | 580 | 488 |
+| get random (txn each) | 1,214 | 1,071 | 773 | 606 |
+| get missing (1 txn) | 617 | 606 | 211 | 195 |
+| range 100 entries (txn each) | 3,769 | 3,718 | 3,051 | 2,951 |
+| get random, 4 readers + writer | 1,383 | 1,289 | 773 | 613 |
+| commit 1 put (no fsync), `--only commit --reps 7` | | | 2,085 | 1,994 |
+| commit 10 puts (no fsync), `--only commit --reps 7` | | | 5,860 | 5,110 |
+| commit 1 put, loaded store, `--only commit --reps 7` | | | 2,100 | 1,880 |
+
+Four changes give these figures. The file format did not change.
+
+1. `Db::get` descends without a cursor object (`treeGet`): 1,754 instructions for each lookup, 3,058 before.
+2. The score that turns interpolated guesses off is kept for each tree in the store, not in each cursor.
+   A lookup on keys that do not spread evenly (hex strings) no longer pays for a bad guess each time.
+   Dense integer keys keep the guess, which saves 17% there.
+3. A read transaction that reuses a reader slot keeps its copy of the meta when the published
+   snapshot is the same, reads the clock once, and skips the release of resources it does not hold:
+   2,043 instructions for a transaction with one get, 3,400 before.
+4. With `cacheReadChecksums()`, pages the writer sealed count as checked (see "Integrity and Read Caching").
+
+A commit of one put on a 3-level tree hashes each touched page twice: once before the copy
+(`verifyBeforeCopy`) and once for the seal. XXH3 and the page copies are about 40% of that
+commit's time. This is the cost of checked copy-on-write pages without a log, and it stays.
 
 ### Optional features and the cost of checked pages
 

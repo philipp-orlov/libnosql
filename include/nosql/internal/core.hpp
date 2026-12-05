@@ -127,6 +127,10 @@ struct DbSlot
     std::uint64_t edgeEpoch = 0;
     PageNo edgeRoot = 0;
     std::uint8_t edgeDepth = 0;  ///< levels in edgePath; 0: none
+    /// Descents left that search by halves before the next guess, and whether that guess is a trial on a tree whose
+    /// guesses went wrong (b_tree.cpp, guessWanted).
+    std::uint8_t guessSkip = 0;
+    std::uint8_t guessTrial = 0;
 };
 
 struct EnvImpl
@@ -141,6 +145,11 @@ struct EnvImpl
     bool preallocate = true;  ///< reserve disk blocks when the file grows
     Durability dura = Durability::Safe;
     std::atomic<bool> failed{false};
+    /// How the guessed searches of each tree went, by sub-database index (b_tree.cpp, guessWanted): a score that
+    /// rises with each guess that landed far off, and whether the tree searches by halves for now. Hints only.
+    static constexpr unsigned kGuessTrees = 64;
+    std::atomic<std::uint8_t> guessScore[kGuessTrees] = {};
+    std::atomic<std::uint8_t> guessHalves[kGuessTrees] = {};
     std::uint64_t dirtyLimit = 256ull << 20;
     /// Write a transaction's pages out early rather than fail at dirtyLimit
     /// (TxnImpl::spill). Off where a page is smaller than a system page: its
@@ -682,7 +691,12 @@ struct TxnImpl
     void reset();
     /// Point the transaction at a committed snapshot: its meta, mapping and
     /// the three reserved trees (free list, main, catalog).
-    void loadSnapshot(const Meta& snapshot, std::shared_ptr<MappedRegion> mapping);
+    void loadSnapshot(const Meta& snapshot, std::shared_ptr<MappedRegion> mapping, std::uint64_t word = 0);
+    /// The publication (EnvImpl::Published::word) `meta` was last loaded from by a reader slot; 0: none.
+    std::uint64_t snapshotWord = 0;
+    /// reset() for an object a reader slot keeps: it was a read transaction and becomes the next one, so
+    /// nothing a write transaction uses needs a look.
+    void resetReader();
 
     Arena& scratch() const noexcept { return env->writeScratch; }
 
@@ -916,11 +930,6 @@ struct CursorImpl
     /// (b_tree.cpp, seekFromPath).
     std::uint8_t pathMisses = 0;
     std::uint8_t pathSkip = 0;
-    /// Leaf searches whose interpolated first probe landed far from the key
-    /// (keys that do not spread evenly between their bounds: an index value
-    /// followed by a row id), and how many descents search by halves instead.
-    std::uint8_t guessMisses = 0;
-    std::uint8_t guessSkip = 0;
 
     Tree& tree() const
     {
@@ -986,6 +995,8 @@ inline Slice leafKeyAt(CursorImpl& c, const Page* p, unsigned i)
     return checkedLeafKey(p, i, c.txn->pageSize() - kPageChecksumBytes);
 }
 Slice cursorValue(CursorImpl& c);
+/// The value under `key` in tree `dbi`: a lookup that keeps no cursor.
+bool treeGet(TxnImpl* t, unsigned dbi, Slice key, Slice* value);
 /// The value of leaf node `i`; out of line only for overflow values.
 Slice leafValueOverflow(TxnImpl* t, const Page* p, unsigned i);
 inline Slice leafValue(TxnImpl* t, const Page* p, unsigned i)

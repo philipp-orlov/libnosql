@@ -141,7 +141,7 @@ void flipByte(const std::filesystem::path& path, std::uint64_t offset)
 
 }  // namespace
 
-TEST(readChecksumCacheForgetsPagesTheWriterRewrites)
+TEST(readChecksumCacheCountsPagesTheWriterSealsAsChecked)
 {
     tst::Scratch scratch("checksum-cache-writer");
     Env env = Env::configure().cacheReadChecksums().open(scratch.file());
@@ -160,9 +160,12 @@ TEST(readChecksumCacheForgetsPagesTheWriterRewrites)
     }
     if (reused == internal::kInvalidPage)
         return;  // the allocator chose otherwise; nothing to test here
-    // The rewritten page is unverified again, so damage to it is caught even
-    // though its page number was checked before.
+    // The check of the old bytes is forgotten, and the bytes the writer sealed count as checked: the
+    // process made them and their checksum together. Damage after that is found as on any checked
+    // page, at the next revalidation.
     flipByte(scratch.file(), reused * 4096 + internal::kPageHdr + 40);
+    env.read([](Txn& txn) { (void)txn.mainDb().get("key"); });
+    env.invalidateReadCache();
     env.read([](Txn& txn) { CHECK_THROWS(txn.mainDb().get("key"), ErrorCode::Corrupted); });
 }
 

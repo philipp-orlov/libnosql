@@ -168,7 +168,7 @@ inline std::uint64_t memoryOrder(std::uint64_t x) noexcept
 /// so eight bytes at a time beats a call to memcmp per probe.
 struct LexCmp
 {
-    int operator()(Slice a, Slice b) const noexcept
+    NOSQL_ALWAYS_INLINE int operator()(Slice a, Slice b) const noexcept
     {
         const std::byte* pa = a.data();
         const std::byte* pb = b.data();
@@ -317,13 +317,36 @@ unsigned guessSlot(const Bounds& b, Slice key, unsigned n) noexcept
     const std::byte* hi = b.high.data();
     const std::size_t m = std::min(b.low.size(), b.high.size());
     std::size_t at = 0;
-    while (at < m && lo[at] == hi[at])
-        ++at;
+    // Eight bytes at a time: the bounds of a page share most of a long key.
+    while (at + 8 <= m) {
+        std::uint64_t x, y;
+        std::memcpy(&x, lo + at, 8);
+        std::memcpy(&y, hi + at, 8);
+        if (x != y) {
+            // The equal bytes of the two words lead the difference in memory order.
+            std::uint64_t d = memoryOrder(x ^ y);
+            while (!(d >> 56)) {
+                d <<= 8;
+                ++at;
+            }
+            break;
+        }
+        at += 8;
+    }
+    if (at + 8 > m)
+        while (at < m && lo[at] == hi[at])
+            ++at;
     auto word = [at](Slice s) {
         if (at + 8 <= s.size()) {
             std::uint64_t v;
             std::memcpy(&v, s.data() + at, 8);
             return memoryOrder(v);
+        }
+        if (s.size() >= 8 && at < s.size()) {
+            // The key's last eight bytes, moved up so the byte at `at` leads and zeros follow the key's end.
+            std::uint64_t v;
+            std::memcpy(&v, s.data() + s.size() - 8, 8);
+            return memoryOrder(v) << ((at + 8 - s.size()) * 8);
         }
         std::uint64_t v = 0;
         for (std::size_t j = 0; j < 8; ++j)
@@ -338,6 +361,50 @@ unsigned guessSlot(const Bounds& b, Slice key, unsigned n) noexcept
         return n - 1;
     const unsigned g = unsigned(double(k - a) / double(z - a) * double(n));
     return g < n ? g : n - 1;
+}
+
+/// Whether this descent of tree `dbi` searches its pages by a guess (guessSlot). Keys that do not spread evenly
+/// between a page's bounds (text with shared digits, an index value followed by a row id) make the guess land far
+/// off, and a search from a bad guess costs about twice a search by halves. The store keeps a score for each tree,
+/// which every cursor and lookup shares; a tree with a bad score searches by halves and tries a guess now and then.
+inline bool guessWanted(TxnImpl* t, unsigned dbi) noexcept
+{
+    DbSlot& s = t->dbs[dbi];
+    if (s.guessSkip) {
+        --s.guessSkip;
+        return false;
+    }
+    if (t->env->guessHalves[dbi % EnvImpl::kGuessTrees].load(std::memory_order_relaxed) && !s.guessTrial) {
+        s.guessTrial = 1;
+        s.guessSkip = 63;
+        return false;
+    }
+    return true;
+}
+
+/// Records how a guessed leaf search went: `far`, the guess landed further off than a search by halves costs.
+inline void guessNoted(TxnImpl* t, unsigned dbi, bool far) noexcept
+{
+    DbSlot& s = t->dbs[dbi];
+    s.guessTrial = 0;
+    std::atomic<std::uint8_t>& score = t->env->guessScore[dbi % EnvImpl::kGuessTrees];
+    std::atomic<std::uint8_t>& halves = t->env->guessHalves[dbi % EnvImpl::kGuessTrees];
+    const unsigned now = score.load(std::memory_order_relaxed);
+    if (!far) {
+        // The usual case writes nothing: the score is shared by every thread that reads the tree.
+        if (now) {
+            const unsigned next = now > 2 ? now - 2 : 0;
+            score.store(std::uint8_t(next), std::memory_order_relaxed);
+            if (next <= 3 && halves.load(std::memory_order_relaxed))
+                halves.store(0, std::memory_order_relaxed);
+        }
+        return;
+    }
+    const unsigned next = now + 3 > 12 ? 12 : now + 3;
+    if (next != now)
+        score.store(std::uint8_t(next), std::memory_order_relaxed);
+    if (next >= 9 && !halves.load(std::memory_order_relaxed))
+        halves.store(1, std::memory_order_relaxed);
 }
 
 /// First slot in [lo, hi) for which `before` is false (it holds for a prefix
@@ -1402,9 +1469,7 @@ void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b, b
 {
     // A cursor whose guesses keep landing far off searches by halves for a
     // while: bounds are not passed down, so no page interpolates.
-    const bool guess = c.guessSkip == 0;
-    if (!guess)
-        --c.guessSkip;
+    const bool guess = guessWanted(c.txn, c.dbi);
     while (isBranch(c.pg[c.top])) {
         const Page* p = c.pg[c.top];
         if (p->nkeys == 0)
@@ -1461,12 +1526,7 @@ void descendTo(CursorImpl& c, Slice key, CompareFn cmp, bool* exact, Bounds b, b
     bool far = false;
     c.idx[c.top] =
         std::uint16_t(leafLowerBoundIn(c.pg[c.top], key, cmp, b, exact, c.txn->pageSize(), &far));
-    if (!far) {
-        c.guessMisses = 0;
-    } else if (++c.guessMisses >= 2) {
-        c.guessMisses = 0;
-        c.guessSkip = 64;
-    }
+    guessNoted(c.txn, c.dbi, far);
 }
 
 void checkIntegerKey(const Tree& tr, Slice key)
@@ -1479,6 +1539,52 @@ void checkIntegerKey(const Tree& tr, Slice key)
 }
 
 }  // namespace
+
+bool treeGet(TxnImpl* t, unsigned dbi, Slice key, Slice* value)
+{
+    if (dbi >= t->dbs.size() || !t->dbs[dbi].loaded)
+        throw Error(ErrorCode::BadTransaction, "database handle was dropped");
+    const Tree& tr = t->dbs[dbi].tree;
+    if (tr.root == kInvalidPage)
+        return false;
+    checkIntegerKey(tr, key);
+    const CompareFn cmp = comparatorFor(tr.flags);
+    const std::size_t ps = t->pageSize();
+    const bool guess = guessWanted(t, dbi);
+    Bounds b;
+    const Page* p = t->getPage(tr.root);
+    for (int depth = 0; isBranch(p); ++depth) {
+        if (p->nkeys == 0)
+            throw Error(ErrorCode::Corrupted, "empty branch page");
+        if (depth + 1 >= kMaxDepth)
+            throw Error(ErrorCode::Corrupted, "b-tree exceeded maximum depth");
+        const unsigned i = guess ? branchSearchIn(p, key, cmp, b, ps) : branchSearch(p, key, cmp, ps);
+        // As in descendTo: the child's keys lie between the separators either side of it.
+        if (p->flags & P_SHARED) {
+            b = Bounds{};
+        } else if (guess) {
+            const std::size_t top = nodeTop(p, ps);
+            if (i > 0)
+                b.low = checkedBranchKey(p, i, top);
+            if (i + 1u < p->nkeys)
+                b.high = checkedBranchKey(p, i + 1, top);
+        }
+        p = t->getPage(checkedChild(p, i, ps));
+    }
+    bool exact = false;
+    unsigned i;
+    if (guess) {
+        bool far = false;
+        i = leafLowerBoundIn(p, key, cmp, b, &exact, ps, &far);
+        guessNoted(t, dbi, far);
+    } else {
+        i = leafLowerBound(p, key, cmp, &exact, ps);
+    }
+    if (!exact)
+        return false;
+    *value = leafValue(t, p, i);
+    return true;
+}
 
 std::uint64_t treeRank(CursorImpl& c, Slice key)
 {

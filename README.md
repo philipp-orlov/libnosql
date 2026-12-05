@@ -254,9 +254,10 @@ open or lock, so each thread can hold its own.
 
 `cacheReadChecksums()` is an opt-in read optimization. Copy-on-write makes a
 committed page immutable until a later commit recycles its number, and the
-writer clears the remembered check for exactly the pages it rewrites before it
-publishes them, so a check made by any read transaction stays good for every
-later one, on every thread, until the page really changes. What the cache cannot
+writer replaces the remembered check for exactly the pages it rewrites before it
+publishes them (the bytes it sealed itself count as checked), so a check made by
+any read transaction stays good for every later one, on every thread, until the
+page really changes. What the cache cannot
 see is the file changing underneath the process -- a media or memory fault --
 so every remembered check is dropped after `revalidateAfter()` (default one
 minute), and `Env::invalidateReadCache()` drops them on demand.
@@ -363,9 +364,10 @@ the levels above it. When the key is past the cursor's leaf, the parent's
 separators are tried outwards from the slot the cursor took (the next leaf, two
 on, four on) before the page is searched whole, which is what stepping from one
 distinct index value to the next amounts to. The first probe of a page is
-interpolated from the keys either side of it; a cursor whose keys do not spread
-evenly, so that those guesses keep landing far off, searches by halves for a
-while instead.
+interpolated from the keys either side of it. A tree whose keys do not spread
+evenly, so that those guesses keep landing far off, searches by halves instead,
+and tries one guess in 64 descents to find when the keys changed. The store
+keeps this score for each tree, so a new cursor or `Db::get` starts with it.
 
 Every branch slot records how many entries lie under it, so
 `Db::countRange(lo, hi)` counts a key range and `Cursor::skip(n)` moves `n`
