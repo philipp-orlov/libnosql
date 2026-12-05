@@ -114,6 +114,8 @@ void syncIfDue(EnvImpl& e) noexcept
         return;  // a commit or Env::sync() synced within the interval
     {
         std::lock_guard<std::mutex> lk(e.mtx);
+        if (e.dura != Durability::Lazy)
+            return;  // Env::setDurability() changed the mode
         if (e.meta.txnid <= e.durableTxn)
             return;  // nothing waiting
     }
@@ -146,6 +148,12 @@ void backgroundSyncLoop(EnvImpl* e)
 }
 
 }  // namespace
+
+/// Env::setDurability() with backgroundSync: the thread Options::backgroundSync() starts.
+void startBackgroundSync(EnvImpl& e)
+{
+    e.syncThread = std::thread(backgroundSyncLoop, &e);
+}
 
 /// The newest free-list entry a writer may recycle: none a live reader's
 /// snapshot needs, and none the newest durable snapshot needs. Pages retired
@@ -708,8 +716,8 @@ Env Env::Options::open(const std::filesystem::path& path) const
 
     const std::size_t ps = e->pageSize;
     e->buffers.configure(ps, bufferCache_);
-    e->sealed = sealedCommits_ && e->dura == Durability::Safe && !e->pipelined &&
-                manifestCapacity(ps) > 0;
+    e->sealCapable = sealedCommits_ && !e->pipelined && manifestCapacity(ps) > 0;
+    e->sealed = e->sealCapable && e->dura == Durability::Safe;
     if (e->sealed)
         e->metaUndo.resize(ps);
     // A spilled buffer gives its memory back only as whole system pages.
@@ -861,6 +869,38 @@ void Env::sync(bool force)
         e.failed.store(true);
         throw;
     }
+}
+
+Durability Env::durability() const
+{
+    internal::EnvImpl& e = internal::openEnv(impl_);
+    std::lock_guard<std::mutex> lk(e.mtx);
+    return e.dura;
+}
+
+void Env::setDurability(Durability mode, bool backgroundSync, std::chrono::milliseconds timeout)
+{
+    internal::EnvImpl& e = internal::openEnv(impl_);
+    if (e.readOnly)
+        throw Error(ErrorCode::InvalidArgument, "a read-only store has no durability to set");
+    if (e.pipelined)
+        throw Error(ErrorCode::InvalidArgument, "a store opened with pipelineCommits() keeps Durability::Safe");
+    // A write transaction decides by the mode when it begins (which pages it may reuse, whether
+    // its commit is sealed), so the mode changes while this one holds the write slot.
+    Txn hold = timeout == std::chrono::milliseconds::max() ? writeTxn() : writeTxn(timeout);
+    if (e.dura != mode) {
+        // Every commit so far becomes durable: the state in which each mode starts.
+        sync(true);
+        std::lock_guard<std::mutex> sl(e.syncMtx);
+        std::lock_guard<std::mutex> lk(e.mtx);
+        e.dura = mode;
+        e.sealed = e.sealCapable && mode == Durability::Safe;
+        if (e.sealed)
+            e.metaUndo.resize(e.pageSize);
+    }
+    if (backgroundSync && mode == Durability::Lazy && e.syncIntervalNs > 0 && !e.syncThread.joinable())
+        internal::startBackgroundSync(e);
+    hold.abort();
 }
 
 std::uint64_t Env::commitGeneration() const noexcept

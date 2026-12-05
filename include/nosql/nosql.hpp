@@ -826,6 +826,17 @@ public:
     /// A failure poisons the environment (see Env::writeTxn).
     void sync(bool force = true);
 
+    /// The durability mode now: the one the store was opened with, or the last one set.
+    Durability durability() const;
+    /// Change the durability mode of the open store, for every handle on it. It waits for the
+    /// write slot, makes every commit so far durable (as sync()), and the commits that follow
+    /// use `mode`. With `backgroundSync`, a store set to Lazy also syncs from a thread of its
+    /// own, as with Options::backgroundSync(). Throws ErrorCode::InvalidArgument for a read-only
+    /// store and for one opened with pipelineCommits(), and ErrorCode::Busy when the write slot
+    /// is not free within `timeout`. Do not call it from a thread that holds a write transaction.
+    void setDurability(Durability mode, bool backgroundSync = false,
+                       std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
+
     /// Forget every cached page check (see Options::cacheReadChecksums), so
     /// the next access to each page verifies it again. A no-op without the
     /// cache.
