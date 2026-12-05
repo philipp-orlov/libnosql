@@ -221,6 +221,43 @@ TEST(noMetaSyncPowerCutKeepsTheSnapshotBeforeAnUnflushedMeta)
     CHECK_EQ(opened, olderTxn);
 }
 
+/// Env::setDurability: a power cut after the change to None opens on the commit the change
+/// made durable, and a power cut after the change back to Safe opens on the newest commit.
+TEST(powerCutsAfterADurabilityChangeOpenOnADurableCommit)
+{
+    tst::Scratch scratch("power-switch");
+    const auto file = scratch.file();
+    const auto cut = scratch.file("cut.db");
+    Env env = Env::configure().pageSize(4096).syncInterval(std::chrono::hours(1)).open(file);
+    State expect;
+    for (int round = 0; round < 3; ++round)
+        rewriteAll(env, round, expect);
+    for (int turn = 0; turn < 3; ++turn) {
+        env.setDurability(turn == 1 ? Durability::Lazy : Durability::None);
+        const State synced = expect;
+        const std::uint64_t syncedTxn = env.commitGeneration();
+        CHECK_EQ(env.stats().durableTxn, syncedTxn);
+        for (int round = 0; round < 6; ++round) {
+            rewriteAll(env, 10 * turn + round, expect);
+            if (env.stats().durableTxn != syncedTxn)
+                break;  // a commit synced on its own: enough retired pages waited
+            std::filesystem::copy_file(file, cut, std::filesystem::copy_options::overwrite_existing);
+            std::uint64_t opened = 0;
+            CHECK(contentsOf(cut, &opened) == synced);
+            CHECK_EQ(opened, syncedTxn);
+        }
+        env.setDurability(Durability::Safe);
+        for (int round = 0; round < 4; ++round) {
+            rewriteAll(env, 100 * (turn + 1) + round, expect);
+            std::filesystem::copy_file(file, cut, std::filesystem::copy_options::overwrite_existing);
+            std::uint64_t opened = 0;
+            CHECK(contentsOf(cut, &opened) == expect);
+            CHECK_EQ(opened, env.commitGeneration());
+        }
+    }
+    env.read([](Txn& t) { checkIntegrity(t); });
+}
+
 /// Under Lazy and None the meta page reaches the file only in a sync, after
 /// the data it names has been flushed. At any moment in between, the file
 /// opens on the last sync with that snapshot whole, however much the commits

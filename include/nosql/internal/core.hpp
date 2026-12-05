@@ -208,6 +208,8 @@ struct EnvImpl
     /// Options::sealedCommits(), under Safe without pipelining and where a meta page has
     /// room for a manifest: a commit flushes once. See writeMeta() and format.hpp.
     bool sealed = false;
+    /// What `sealed` is under Safe: Env::setDurability() turns it on and off with the mode.
+    bool sealCapable = false;
     std::vector<std::byte> metaUndo;  ///< a page: the slot a sealed commit is writing, as it was
     /// A sealed commit newer than the one the store opened on, whose pages were not all
     /// in the file (EnvStats::rolledBackTxn); zero when there was none.

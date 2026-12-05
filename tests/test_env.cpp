@@ -170,6 +170,114 @@ std::pair<unsigned, unsigned> barriersOf(F&& fn)
 
 }  // namespace
 
+TEST(setDurabilityChangesWhatACommitFlushes)
+{
+    tst::Scratch s("env");
+    const auto put = [](Env& e, int i) {
+        e.write([&](Txn& t) { t.mainDb().put(tst::keyOf(i), "v"); });
+    };
+    const auto flushes = [](std::pair<unsigned, unsigned> barriers) { return barriers.first + barriers.second; };
+    {
+        Env e = Env::configure().open(s.file());
+        CHECK(e.durability() == Durability::Safe);
+        CHECK(flushes(barriersOf([&] { put(e, 0); })) >= 1u);
+        CHECK_EQ(e.stats().durableTxn, e.stats().lastTxn);
+
+        // None: commits flush nothing, and a reader sees them.
+        e.setDurability(Durability::None);
+        CHECK(e.durability() == Durability::None);
+        const std::uint64_t durable = e.stats().durableTxn;
+        CHECK_EQ(flushes(barriersOf([&] {
+                     for (int i = 1; i < 6; ++i)
+                         put(e, i);
+                 })),
+                 0u);
+        CHECK_EQ(e.stats().durableTxn, durable);
+        CHECK_EQ(e.stats().lastTxn, durable + 5);
+        e.read([](Txn& t) { CHECK_EQ(t.mainDb().count(), std::uint64_t(6)); });
+
+        // Back to Safe: the change itself makes the five commits durable, and each commit flushes again.
+        e.setDurability(Durability::Safe);
+        CHECK_EQ(e.stats().durableTxn, e.stats().lastTxn);
+        CHECK(flushes(barriersOf([&] { put(e, 6); })) >= 1u);
+        CHECK_EQ(e.stats().durableTxn, e.stats().lastTxn);
+
+        // Lazy with no interval syncs at every commit; the same mode again changes nothing.
+        e.setDurability(Durability::None);
+        e.setDurability(Durability::None);
+        put(e, 7);
+        CHECK(e.stats().durableTxn < e.stats().lastTxn);
+        e.setDurability(Durability::NoMetaSync);
+        CHECK_EQ(e.stats().durableTxn, e.stats().lastTxn);
+        put(e, 8);
+        e.read([](Txn& t) { checkIntegrity(t); });
+    }
+    {
+        Env e = Env::configure().open(s.file());
+        e.read([](Txn& t) {
+            CHECK_EQ(t.mainDb().count(), std::uint64_t(9));
+            checkIntegrity(t);
+        });
+    }
+    {
+        Env e = Env::configure().readOnly().open(s.file());
+        CHECK_THROWS(e.setDurability(Durability::None), ErrorCode::InvalidArgument);
+    }
+}
+
+TEST(setDurabilityLazyWithItsOwnSyncThread)
+{
+    tst::Scratch s("env");
+    Env e = Env::configure().syncInterval(std::chrono::milliseconds(20)).open(s.file());
+    e.setDurability(Durability::Lazy, true);
+    e.write([](Txn& t) { t.mainDb().put("k", "v"); });
+    // No commit follows: the thread makes this one durable.
+    for (int i = 0; i < 500 && e.stats().durableTxn != e.stats().lastTxn; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK_EQ(e.stats().durableTxn, e.stats().lastTxn);
+    // A second handle's write transaction holds the slot: the change gives up.
+    {
+        Txn w = e.writeTxn();
+        std::thread other([&] {
+            CHECK_THROWS(e.setDurability(Durability::Safe, false, std::chrono::milliseconds(20)), ErrorCode::Busy);
+        });
+        other.join();
+        w.abort();
+    }
+    CHECK(e.durability() == Durability::Lazy);
+}
+
+TEST(setDurabilityWhileWritersAndReadersRun)
+{
+    tst::Scratch s("env");
+    Env e = Env::configure().syncInterval(std::chrono::milliseconds(1)).open(s.file());
+    std::atomic<bool> stop{false};
+    std::atomic<int> written{0};
+    std::thread writer([&] {
+        for (int i = 0; !stop.load(); ++i) {
+            e.write([&](Txn& t) { t.mainDb().put(tst::keyOf(i % 200), tst::blob(60, i)); });
+            written.store(i + 1);
+        }
+    });
+    std::thread reader([&] {
+        while (!stop.load())
+            e.read([](Txn& t) { (void)t.mainDb().count(); });
+    });
+    const Durability modes[] = {Durability::None, Durability::Safe, Durability::Lazy, Durability::NoMetaSync};
+    for (int i = 0; i < 40; ++i) {
+        e.setDurability(modes[i % 4]);
+        const int seen = written.load();
+        while (written.load() < seen + 3)
+            std::this_thread::yield();
+    }
+    stop.store(true);
+    writer.join();
+    reader.join();
+    e.setDurability(Durability::Safe);
+    CHECK_EQ(e.stats().durableTxn, e.stats().lastTxn);
+    e.read([](Txn& t) { checkIntegrity(t); });
+}
+
 TEST(lazyDurabilitySyncsOncePerInterval)
 {
     tst::Scratch s("env");

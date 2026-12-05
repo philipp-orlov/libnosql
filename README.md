@@ -400,6 +400,13 @@ device flushes per interval however many commits land in it. Nothing syncs on a
 timer, so call `Env::sync()` on an idle `Lazy` store to bound what a crash can
 lose; closing the store syncs too. `Env::sync()` blocks neither readers nor the
 writer, and is how you make a `Durability::None`-mode bulk load durable.
+
+`Env::setDurability(mode)` changes the mode of an open store, for every handle
+on it. It waits for the write slot, makes every commit so far durable, and the
+commits that follow use `mode`. `setDurability(Durability::Lazy, true)` also
+starts the store's sync thread, as `backgroundSync()` does at open. A third
+argument is a timeout for the write slot. A read-only store and a store opened
+with `pipelineCommits()` refuse the change. `Env::durability()` reads the mode.
 `EnvStats::durableTxn` is the newest commit on stable storage.
 
 ### Maintenance
