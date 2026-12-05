@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libnosql VERSION 0.1.0 LANGUAGES CXX)
+project(libnosql VERSION 1.0.26.1205 LANGUAGES CXX)
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "libnosql requires a 64-bit target")
 endif()
