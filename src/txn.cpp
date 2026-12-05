@@ -37,6 +37,15 @@ void TxnImpl::releaseResources()
     // Every owned buffer came from env->buffers, so `owned` is empty
     // whenever `env` is not set. One lock and one counter update for the
     // whole list: a large commit hands back tens of thousands at once.
+    // A read transaction holds none of what follows: it ends, and begins again, without the walk through
+    // the write transaction's containers.
+    if (readOnly && owned.empty() && dirty.empty() && spilled.empty()) {
+        region.reset();
+        seen.clear();
+        parent = nullptr;
+        child = nullptr;
+        return;
+    }
     if (!owned.empty() && env) {
         std::uint64_t bytes = 0;
         for (const auto& [buf, npages] : owned)
@@ -118,6 +127,7 @@ void TxnImpl::reset()
     releaseResources();
     resizeDbs(0);
     meta = Meta{};
+    snapshotWord = 0;
     env = nullptr;
     readOnly = false;
     finished = false;
@@ -151,9 +161,18 @@ void TxnImpl::reset()
     seq = 1;
 }
 
-void TxnImpl::loadSnapshot(const Meta& snapshot, std::shared_ptr<MappedRegion> mapping)
+void TxnImpl::resetReader()
 {
-    meta = snapshot;
+    finished = false;
+    broken = false;
+}
+
+void TxnImpl::loadSnapshot(const Meta& snapshot, std::shared_ptr<MappedRegion> mapping, std::uint64_t word)
+{
+    // A reader slot's object that last read this very publication holds its meta record already.
+    if (!word || word != snapshotWord)
+        meta = snapshot;
+    snapshotWord = word;
     region = std::move(mapping);
     lastPgno = meta.lastPgno;
     namedDbs = meta.namedDbs;
@@ -913,9 +932,12 @@ void writePages(TxnImpl* t)
         }
         const unsigned n = sealForFile(buf, ps);
         list(p, n, reinterpret_cast<const std::byte*>(buf));
-        // Before the meta that publishes these bytes: a reader that can see
-        // them must find them unverified.
+        // Before the meta that publishes these bytes: the old bytes' check is forgotten, and the
+        // new bytes count as checked. This process made them and their seal together, so a
+        // check now would compare the two copies it just wrote. A page changed under the
+        // process afterwards is found as any other, at the next revalidateAfter() reset.
         e->validation.invalidate(p, n);
+        e->validation.markValidated(p);
         // Spans gather only behind the run's first page, so without the
         // mapping a written page never joins a spilled page's run.
         if (!runs.empty() && runs.back().second + 1 == p && (kWriteThroughMapping || !runSpilled)) {

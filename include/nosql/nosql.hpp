@@ -628,8 +628,9 @@ public:
         }
         /// Let read transactions trust a page checksum this process has
         /// already verified. Copy-on-write makes a committed page immutable
-        /// until a later commit recycles its number, and the writer clears the
-        /// cached check for exactly the pages it rewrites, so the cache is
+        /// until a later commit recycles its number, and the writer replaces the
+        /// cached check for exactly the pages it rewrites (the bytes it sealed
+        /// itself count as checked), so the cache is
         /// exact with respect to this process's own writes and is shared by
         /// every reader for the life of the environment. What it cannot see is
         /// the file changing underneath the process -- media or memory faults

@@ -20,11 +20,12 @@ namespace nosql::internal {
 /// Copy-on-write means a committed page is immutable until its page number is
 /// recycled by a later commit, so a successful check stays true until the
 /// writer overwrites that page -- and the writer knows exactly which pages it
-/// writes. One bit per page number, set by readers after a check and cleared
-/// by the writer before it publishes the meta page that makes the new bytes
-/// visible, therefore caches verification across transactions and threads
-/// without ever trusting a page this process has not checked since it was
-/// last written.
+/// writes. One bit per page number, set by readers after a check, caches
+/// verification across transactions and threads. Before the writer publishes
+/// the meta page that makes new bytes visible, it drops the bit of the old
+/// bytes and sets it for the new: this process made those bytes and their
+/// checksum together, so a check now would compare the two with each other.
+/// A bit therefore always stands for bytes this process checked or sealed.
 ///
 /// What the cache cannot see is the page changing underneath the process:
 /// bit rot on the device, or a fault in memory the OS has the file cached
@@ -123,7 +124,13 @@ public:
     {
         if (!wordCount_ || resetEveryNs_ <= 0)
             return;
-        const std::int64_t now = nowNs();
+        maybeReset(nowNs());
+    }
+    /// The same with the steady clock's reading the caller already has.
+    void maybeReset(std::int64_t now) noexcept
+    {
+        if (!wordCount_ || resetEveryNs_ <= 0)
+            return;
         std::int64_t last = lastResetNs_.load(std::memory_order_relaxed);
         if (now - last < resetEveryNs_)
             return;

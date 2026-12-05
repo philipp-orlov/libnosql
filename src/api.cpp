@@ -302,10 +302,10 @@ Txn Env::readTxn()
     EnvImpl* e = &openEnv(impl_);
     if (e->failed.load())
         throw Error(ErrorCode::BadTransaction, "commit failed; close and reopen the environment");
-    e->validation.maybeReset();
     // An fstat per reader would cost a system call per request: readers check
     // now and then, outside the lock.
     const std::int64_t now = nowNs();
+    e->validation.maybeReset(now);
     std::int64_t last = e->lastIntactCheckNs.load(std::memory_order_relaxed);
     if (now - last >= kIntactCheckNs &&
         e->lastIntactCheckNs.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
@@ -338,7 +338,7 @@ Txn Env::readTxn()
         if (word) {
             try {
                 if (slot->txn && slot->txn.use_count() == 1)
-                    slot->txn->reset();
+                    slot->txn->resetReader();
                 else
                     slot->txn = std::make_shared<TxnImpl>();  // a handle outlived the last one
             } catch (...) {
@@ -353,7 +353,7 @@ Txn Env::readTxn()
             t->readOnly = true;
             // The entry holds the mapping for as long as the slot names it: no count to share.
             t->loadSnapshot(snapshot.meta, std::shared_ptr<MappedRegion>(std::shared_ptr<MappedRegion>(),
-                                                                         snapshot.region.get()));
+                                                                         snapshot.region.get()), word);
             t->readerSlot = index;
             slot->since.store(now, std::memory_order_relaxed);
             t->txnid = t->meta.txnid;
@@ -676,10 +676,10 @@ const std::string& Db::name() const
 std::optional<Slice> Db::get(Slice key) const
 {
     TxnImpl* t = live(txn_.get());
-    CursorImpl c = probe(t, dbi_);
-    if (!cursorSeekExact(c, key))
+    Slice value;
+    if (!treeGet(t, dbi_, key, &value))
         return std::nullopt;
-    return cursorValue(c);
+    return value;
 }
 
 Slice Db::at(Slice key) const
