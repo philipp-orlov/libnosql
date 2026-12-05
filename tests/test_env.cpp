@@ -667,6 +667,7 @@ Barriers barriersOf(Env& env, int puts, int seed)
 /// Options::sealedCommits(): one flush per commit where the commit's pages fit the meta
 /// page's manifest, two where they do not or where a meta page has no room for one; the
 /// store is at format 9 from its first sealed commit, and opens with or without the option.
+/// (Pipelined commits do not seal: the stores here turn them off, also in a build that turns them on by default.)
 TEST(sealedCommitsFlushOnceWhereTheManifestFits)
 {
     tst::Scratch s("sealed");
@@ -679,7 +680,7 @@ TEST(sealedCommitsFlushOnceWhereTheManifestFits)
     // Not raised to format 9 (7, or 8 where the build's trees are prefix-compressed).
     CHECK(internal::metaVersion(newestMetaOf(s.file(), 4096)) < internal::kFormatSealed);
     {
-        Env e = Env::configure().sealedCommits().open(s.file());
+        Env e = Env::configure().sealedCommits().pipelineCommits(false).open(s.file());
         for (int i = 1; i < 6; ++i) {
             const Barriers sealed = barriersOf(e, 5, i);
             CHECK_EQ(sealed.data, 1u);
@@ -722,7 +723,7 @@ TEST(sealedCommitsFlushOnceWhereTheManifestFits)
     {
         // A 1 KiB meta page has no room for a manifest: the option changes nothing.
         tst::Scratch small("sealed-small");
-        Env e = Env::configure().pageSize(1024).sealedCommits().open(small.file());
+        Env e = Env::configure().pageSize(1024).sealedCommits().pipelineCommits(false).open(small.file());
         const Barriers b = barriersOf(e, 5, 0);
         CHECK_EQ(b.meta, 1u);
         e.close();
@@ -738,7 +739,7 @@ TEST(sealedCommitWithADamagedPageIsPassedOver)
     tst::Scratch s("sealed-damage");
     std::uint64_t lost = 0;
     {
-        Env e = Env::configure().sealedCommits().open(s.file());
+        Env e = Env::configure().sealedCommits().pipelineCommits(false).open(s.file());
         e.write([](Txn& t) { t.mainDb().put("key", "old"); });
         e.write([](Txn& t) { t.mainDb().put("key", "new"); });
         lost = e.stats().lastTxn;
@@ -754,7 +755,7 @@ TEST(sealedCommitWithADamagedPageIsPassedOver)
         file.put(char(c ^ 0x5a));
     }
     {
-        Env e = Env::configure().sealedCommits().open(s.file());
+        Env e = Env::configure().sealedCommits().pipelineCommits(false).open(s.file());
         CHECK_EQ(e.stats().rolledBackTxn, lost);
         CHECK_EQ(e.stats().lastTxn, lost - 1);
         e.read([](Txn& t) {
