@@ -880,7 +880,7 @@ void checkIntegrity(Txn& t);
 /// Reclaims space that the in-place free list cannot return to the file.
 void compact(const std::filesystem::path& src, const std::filesystem::path& dst);
 
-/// Library version, e.g. "0.1.0".
+/// Library version, e.g. "1.0.26.1205".
 const char* version() noexcept;
 
 }  // namespace nosql

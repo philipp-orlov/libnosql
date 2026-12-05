@@ -879,7 +879,7 @@ std::uint64_t Env::waitForCommit(std::uint64_t seen, std::chrono::milliseconds t
 
 const char* version() noexcept
 {
-    return "0.1.0";
+    return "1.0.26.1205";
 }
 
 const char* toString(ErrorCode c) noexcept
