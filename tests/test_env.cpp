@@ -178,7 +178,8 @@ TEST(setDurabilityChangesWhatACommitFlushes)
     };
     const auto flushes = [](std::pair<unsigned, unsigned> barriers) { return barriers.first + barriers.second; };
     {
-        Env e = Env::configure().open(s.file());
+        // (A pipelined store keeps Durability::Safe: this is the plain path, whatever the build's default.)
+        Env e = Env::configure().pipelineCommits(false).open(s.file());
         CHECK(e.durability() == Durability::Safe);
         CHECK(flushes(barriersOf([&] { put(e, 0); })) >= 1u);
         CHECK_EQ(e.stats().durableTxn, e.stats().lastTxn);
@@ -228,7 +229,7 @@ TEST(setDurabilityChangesWhatACommitFlushes)
 TEST(setDurabilityLazyWithItsOwnSyncThread)
 {
     tst::Scratch s("env");
-    Env e = Env::configure().syncInterval(std::chrono::milliseconds(20)).open(s.file());
+    Env e = Env::configure().pipelineCommits(false).syncInterval(std::chrono::milliseconds(20)).open(s.file());
     e.setDurability(Durability::Lazy, true);
     e.write([](Txn& t) { t.mainDb().put("k", "v"); });
     // No commit follows: the thread makes this one durable.
@@ -250,7 +251,7 @@ TEST(setDurabilityLazyWithItsOwnSyncThread)
 TEST(setDurabilityWhileWritersAndReadersRun)
 {
     tst::Scratch s("env");
-    Env e = Env::configure().syncInterval(std::chrono::milliseconds(1)).open(s.file());
+    Env e = Env::configure().pipelineCommits(false).syncInterval(std::chrono::milliseconds(1)).open(s.file());
     std::atomic<bool> stop{false};
     std::atomic<int> written{0};
     std::thread writer([&] {
