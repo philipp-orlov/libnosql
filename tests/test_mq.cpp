@@ -704,3 +704,43 @@ TEST(aMoveAssignedReceiptLeavesItsSourceInvalid)
     CHECK_EQ(q.leasedCount(), std::uint64_t(0));
     CHECK_EQ(q.readyCount(), std::uint64_t(1));
 }
+
+TEST(eachRedeliveryCountsOnceAndKeepsTheRecordIntact)
+{
+    tst::Scratch s("mq");
+    Env e = Env::configure().open(s.file());
+    MessageQueue q = MessageQueue::open(e, "orders", MessageQueue::Options().maxDeliveries(100));
+    const std::string body(70000, 'b');
+    q.send(body, "corr-7");
+
+    std::chrono::system_clock::time_point enqueued{};
+    for (std::uint32_t i = 1; i <= 20; ++i) {
+        Receipt r = q.tryReceive();
+        CHECK(r.valid());
+        CHECK_EQ(r.sequence(), std::uint64_t(1));
+        CHECK_EQ(r.message().deliveryCount, i);
+        CHECK_EQ(r.message().body, body);
+        CHECK_EQ(r.message().correlationId, std::string("corr-7"));
+        if (i == 1)
+            enqueued = r.message().enqueuedAt;
+        CHECK(r.message().enqueuedAt == enqueued);
+        if (i % 2) {
+            q.nack(std::move(r));
+        } else {
+            // An aborted receive rolls the count back with the lease.
+            Txn t = e.writeTxn();
+            Receipt rolledBack = q.receive(t);
+            CHECK(!rolledBack.valid());  // the message is leased to r
+            t.abort();
+            q.nack(std::move(r));
+            Txn t2 = e.writeTxn();
+            Receipt again = q.receive(t2);
+            CHECK_EQ(again.message().deliveryCount, i + 1);
+            t2.abort();
+        }
+    }
+    const auto peeked = q.peek();
+    CHECK(peeked.has_value());
+    CHECK_EQ(peeked->deliveryCount, 20u);
+    CHECK_EQ(peeked->body, body);
+}
