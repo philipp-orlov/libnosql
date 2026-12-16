@@ -19,6 +19,8 @@ inline constexpr std::uint8_t kMqExternalBody = 1u << 0;
 
 /// enqueuedAt | expiresAt | deliveryCount | bodyLen | cidLen | flags | pad
 inline constexpr std::size_t kMqRecordHdr = 28;
+/// Byte offset of deliveryCount inside a message record.
+inline constexpr std::size_t kMqDeliveryCountAt = 16;
 /// leaseExpiresAt | consumerToken, then the message record verbatim -- keeping
 /// it verbatim is what makes nack and lease expiry a move rather than a
 /// re-encode, and what makes a crash mid-lease lose nothing.
@@ -80,7 +82,7 @@ inline MqRecord mqDecode(Slice s)
     MqRecord r;
     r.enqueuedAtNanos = mqRead<std::uint64_t>(p);
     r.expiresAtNanos = mqRead<std::uint64_t>(p + 8);
-    r.deliveryCount = mqRead<std::uint32_t>(p + 16);
+    r.deliveryCount = mqRead<std::uint32_t>(p + kMqDeliveryCountAt);
     const auto bodyLen = mqRead<std::uint32_t>(p + 20);
     const auto cidLen = mqRead<std::uint16_t>(p + 24);
     r.flags = mqRead<std::uint8_t>(p + 26);
@@ -89,6 +91,21 @@ inline MqRecord mqDecode(Slice s)
     r.correlationId = std::string_view(s.chars() + kMqRecordHdr, cidLen);
     r.body = Slice(p + kMqRecordHdr + cidLen, bodyLen);
     return r;
+}
+
+/// Rewrites the delivery count of an encoded record in place; `record` points
+/// at the first byte of a record of at least kMqRecordHdr bytes.
+inline void mqSetDeliveryCount(void* record, std::uint32_t count) noexcept
+{
+    writeLittle<std::uint32_t>(static_cast<std::byte*>(record) + kMqDeliveryCountAt, count);
+}
+
+/// Writes the kMqLeaseHdr bytes of a lease header at `out`; the record follows
+/// them verbatim. The same layout mqWrapLease builds.
+inline void mqSetLeaseHeader(void* out, std::uint64_t expiresAtNanos, std::uint64_t token) noexcept
+{
+    writeLittle<std::uint64_t>(out, expiresAtNanos);
+    writeLittle<std::uint64_t>(static_cast<std::byte*>(out) + 8, token);
 }
 
 inline std::string mqWrapLease(std::uint64_t expiresAtNanos, std::uint64_t token, Slice record)

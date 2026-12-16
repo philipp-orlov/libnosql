@@ -45,7 +45,8 @@ using internal::mqLeaseDeadline;
 using internal::mqLeaseToken;
 using internal::mqSeqKey;
 using internal::mqWrapDead;
-using internal::mqWrapLease;
+using internal::mqSetDeliveryCount;
+using internal::mqSetLeaseHeader;
 
 namespace {
 
@@ -194,17 +195,24 @@ struct MessageQueue::Impl
     {
         for (;;) {
             std::uint64_t seq = 0;
-            std::string wire;
+            // The lease value is the ready record verbatim behind a fixed header, so the record is
+            // copied once, straight to where the lease wants it, and the only field that changes,
+            // the delivery count, is patched in place. The buffer owns the bytes because the
+            // tree writes below may move or free the page the cursor read them from.
+            std::string lease;
             {
                 Cursor c = tr.ready.cursor();
                 if (!c.first())
                     return Receipt{};
                 seq = c.key().as<internal::Little<std::uint64_t>>();
-                wire = c.value().string();
+                const Slice v = c.value();
+                lease.resize(kMqLeaseHdr + v.size());
+                std::memcpy(lease.data() + kMqLeaseHdr, v.data(), v.size());
             }
+            const Slice wire = mqUnwrap(Slice(lease), kMqLeaseHdr);
 
             const std::uint64_t now = nowNanos();
-            MqRecord r = mqDecode(wire);
+            const MqRecord r = mqDecode(wire);
             if (r.expiresAtNanos && r.expiresAtNanos <= now) {
                 toDead(tr, seq, wire, DeadReason::Expired, now);
                 changed = true;
@@ -216,8 +224,6 @@ struct MessageQueue::Impl
                 continue;
             }
 
-            ++r.deliveryCount;
-            const std::string rec = mqEncode(r);
             // The counter lives in the transaction that issues the lease, so an abort rolls it back
             // and the next delivery would reuse the token of a receipt the caller still holds.
             // This process-wide floor survives the rollback.
@@ -227,12 +233,14 @@ struct MessageQueue::Impl
                 throw Error(ErrorCode::MapFull, "queue delivery token space exhausted");
             raiseTo(lastIssuedToken, token);
             setScalar(tr.meta, kNextToken, token + 1);
-            tr.lease.put(Slice::ref(seqKey(seq)), mqWrapLease(now + leaseNanos(), token, rec));
+            mqSetDeliveryCount(lease.data() + kMqLeaseHdr, r.deliveryCount + 1);
+            mqSetLeaseHeader(lease.data(), now + leaseNanos(), token);
+            tr.lease.put(Slice::ref(seqKey(seq)), Slice(lease));
             tr.ready.erase(Slice::ref(seqKey(seq)));
             changed = true;
 
             Receipt out;
-            out.msg_ = decode(seq, rec);
+            out.msg_ = decode(seq, wire);
             out.token_ = token;
             out.queueId_ = queueId;
             out.env_ = env;
