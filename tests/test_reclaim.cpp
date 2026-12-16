@@ -566,9 +566,9 @@ TEST(concurrentShrinksNeverCutBelowTheDurableFrontier)
     std::atomic<unsigned> violations{0};
     std::thread monitor([&] {
         std::vector<char> buf(ps);
-        while (!stop.load()) {
-            std::uint64_t bestTxn = 0, bestLast = 0;
-            bool any = false;
+        // The newest meta in the file: its txnid and the last page it names (txnid 0 if none is valid).
+        auto newest = [&](std::uint64_t& last) {
+            std::uint64_t best = 0;
             for (unsigned slot = 0; slot < 2; ++slot) {
                 if (::pread(fd, buf.data(), ps, off_t(slot * ps)) != ssize_t(ps))
                     continue;
@@ -576,16 +576,22 @@ TEST(concurrentShrinksNeverCutBelowTheDurableFrontier)
                 if (p->flags != P_META)
                     continue;
                 const Meta* m = metaOf(p);
-                if (!metaValid(*m, ps))
-                    continue;
-                if (!any || m->txnid > bestTxn) {
-                    any = true;
-                    bestTxn = m->txnid;
-                    bestLast = m->lastPgno;
+                if (metaValid(*m, ps) && m->txnid > best) {
+                    best = m->txnid;
+                    last = m->lastPgno;
                 }
             }
+            return best;
+        };
+        while (!stop.load()) {
+            std::uint64_t bestLast = 0, againLast = 0;
+            const std::uint64_t bestTxn = newest(bestLast);
             struct stat st;
-            if (any && ::fstat(fd, &st) == 0 && (bestLast + 1) * ps > std::uint64_t(st.st_size))
+            if (!bestTxn || ::fstat(fd, &st) != 0 || (bestLast + 1) * ps <= std::uint64_t(st.st_size))
+                continue;
+            // Only a meta that was still the newest across the size check counts: a commit and a
+            // shrink that land between the meta read and fstat() leave an older meta behind.
+            if (newest(againLast) == bestTxn)
                 violations.fetch_add(1);
         }
     });
