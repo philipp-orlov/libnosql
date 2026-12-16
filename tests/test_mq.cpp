@@ -639,3 +639,68 @@ TEST(staleReceiptsStaySafeWhileQueuesInOtherEnvsRaiseTheTokenFloor)
     stop = true;
     noise.join();
 }
+
+TEST(aMovedFromReceiptIsInvalidAndCannotSettleTheMovedLease)
+{
+    tst::Scratch s("mq");
+    Env e = Env::configure().open(s.file());
+    MessageQueue q = MessageQueue::open(e, "orders");
+    q.send("work", "corr");
+
+    Receipt source = q.tryReceive();
+    CHECK(source.valid());
+    Receipt moved(std::move(source));
+    CHECK(!source.valid());  // NOLINT(bugprone-use-after-move): the moved-from state is the point
+    CHECK_EQ(source.sequence(), std::uint64_t(0));
+    CHECK(source.message().body.empty());
+    CHECK(source.message().correlationId.empty());
+    CHECK(moved.valid());
+    CHECK_EQ(moved.sequence(), std::uint64_t(1));
+    CHECK_EQ(moved.message().body, std::string("work"));
+    CHECK_EQ(moved.message().correlationId, std::string("corr"));
+
+    q.ack(std::move(source));  // NOLINT(bugprone-use-after-move)
+    CHECK_EQ(q.leasedCount(), std::uint64_t(1));
+    q.nack(std::move(source));  // NOLINT(bugprone-use-after-move)
+    CHECK_EQ(q.leasedCount(), std::uint64_t(1));
+    CHECK_EQ(q.readyCount(), std::uint64_t(0));
+
+    q.ack(std::move(moved));
+    CHECK_EQ(q.leasedCount(), std::uint64_t(0));
+    CHECK_EQ(q.readyCount(), std::uint64_t(0));
+}
+
+TEST(aMoveAssignedReceiptLeavesItsSourceInvalid)
+{
+    tst::Scratch s("mq");
+    Env e = Env::configure().open(s.file());
+    MessageQueue q = MessageQueue::open(e, "orders");
+    q.send("first");
+    q.send("second");
+
+    Receipt source = q.tryReceive();
+    Receipt target = q.tryReceive();
+    CHECK_EQ(target.sequence(), std::uint64_t(2));
+    q.nack(std::move(target));  // the second goes back; target is now empty
+    CHECK(!target.valid());     // NOLINT(bugprone-use-after-move)
+
+    target = std::move(source);
+    CHECK(!source.valid());  // NOLINT(bugprone-use-after-move)
+    CHECK(target.valid());
+    CHECK_EQ(target.sequence(), std::uint64_t(1));
+    CHECK_EQ(target.message().body, std::string("first"));
+
+    {
+        Txn t = e.writeTxn();
+        q.ack(t, std::move(source));  // NOLINT(bugprone-use-after-move): settles nothing
+        t.commit();
+    }
+    CHECK_EQ(q.leasedCount(), std::uint64_t(1));
+
+    Receipt& alias = target;
+    target = std::move(alias);  // self-move keeps the lease
+    CHECK(target.valid());
+    q.ack(std::move(target));
+    CHECK_EQ(q.leasedCount(), std::uint64_t(0));
+    CHECK_EQ(q.readyCount(), std::uint64_t(1));
+}
