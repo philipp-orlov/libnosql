@@ -744,3 +744,29 @@ TEST(eachRedeliveryCountsOnceAndKeepsTheRecordIntact)
     CHECK_EQ(peeked->deliveryCount, 20u);
     CHECK_EQ(peeked->body, body);
 }
+
+TEST(sweptLeasesKeepTheirBodiesWhenTheTransactionSpills)
+{
+    // A dirty budget of a few pages: the sweep's transaction spills while it
+    // moves the leases, after earlier moves changed the pages it reads from.
+    tst::Scratch s("mq");
+    Env e = Env::configure().dirtyLimit(64 * 1024).open(s.file());
+    MessageQueue q = MessageQueue::open(e, "orders", fastLease(1ms));
+    constexpr int kMessages = 200;
+    const auto bodyOf = [](int i) { return std::string(3000, char('a' + i % 26)) + std::to_string(i); };
+    for (int i = 0; i < kMessages; ++i)
+        q.send(bodyOf(i));
+    auto leased = q.receiveBatch(kMessages, 0ms);
+    CHECK_EQ(leased.size(), std::size_t(kMessages));
+    std::this_thread::sleep_for(20ms);
+    const std::uint64_t spilledBefore = e.stats().spilledPages;
+    CHECK_EQ(q.sweep(), std::uint64_t(kMessages));
+    CHECK(e.stats().spilledPages > spilledBefore);
+    for (int i = 0; i < kMessages; ++i) {
+        Receipt r = q.tryReceive();
+        CHECK(r.valid());
+        CHECK_EQ(r.message().body, bodyOf(int(r.sequence() - 1)));
+        CHECK_EQ(r.message().deliveryCount, 2u);
+        q.ack(std::move(r));
+    }
+}
