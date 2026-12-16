@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "nosql/blob_storage.hpp"
@@ -74,8 +75,24 @@ class Receipt
 {
 public:
     Receipt() = default;
-    Receipt(Receipt&&) noexcept = default;
-    Receipt& operator=(Receipt&&) noexcept = default;
+    /// A move hands the lease over: the source is left invalid and holds no
+    /// lease identity, so settling it cannot touch the destination's lease.
+    Receipt(Receipt&& other) noexcept
+        : msg_(std::move(other.msg_)), token_(other.token_), queueId_(other.queueId_), env_(other.env_)
+    {
+        other.release();
+    }
+    Receipt& operator=(Receipt&& other) noexcept
+    {
+        if (this != &other) {
+            msg_ = std::move(other.msg_);
+            token_ = other.token_;
+            queueId_ = other.queueId_;
+            env_ = other.env_;
+            other.release();
+        }
+        return *this;
+    }
     Receipt(const Receipt&) = delete;
     Receipt& operator=(const Receipt&) = delete;
 
@@ -86,6 +103,20 @@ public:
 
 private:
     friend class MessageQueue;
+    void release() noexcept
+    {
+        msg_.sequence = 0;
+        msg_.deliveryCount = 0;
+        msg_.enqueuedAt = {};
+        msg_.expiresAt = {};
+        msg_.correlationId.clear();
+        msg_.body.clear();
+        msg_.blobKey.clear();
+        token_ = 0;
+        queueId_ = {};
+        env_ = nullptr;
+    }
+
     Message msg_;
     /// Identifies this particular delivery. A receipt whose lease expired and
     /// was swept back to the queue carries a stale token, and settling it must
