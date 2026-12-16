@@ -181,6 +181,19 @@ struct MessageQueue::Impl
         return m;
     }
 
+    /// A copy of `v`, a value read in this write transaction, that a write can
+    /// take. A page the transaction already changed is a buffer of its own,
+    /// which a write that spills (Env::Options::spillDirtyPages) gives back
+    /// before it reads its value; a value read from such a page is copied
+    /// first. Valid until the next call on this thread; keeps its capacity, so
+    /// no allocation once warm.
+    static Slice stable(Slice v)
+    {
+        thread_local std::string scratch;
+        scratch.assign(reinterpret_cast<const char*>(v.data()), v.size());
+        return Slice(scratch);
+    }
+
     void toDead(const MqTrees& tr, std::uint64_t seq, Slice wire, DeadReason why,
                 std::uint64_t at) const
     {
@@ -263,7 +276,7 @@ struct MessageQueue::Impl
         } else if (requeue) {
             // Back under its original sequence, so a message that keeps failing
             // cannot overtake fresh traffic on every retry.
-            tr.ready.put(Slice::ref(seqKey(seq)), wire);
+            tr.ready.put(Slice::ref(seqKey(seq)), stable(wire));
         }
         tr.lease.erase(Slice::ref(seqKey(seq)));
         return true;
@@ -673,7 +686,8 @@ std::uint64_t MessageQueue::sweep()
             const Slice wire = mqUnwrap(*current, kMqLeaseHdr);
             if (mqLeaseDeadline(*current) != deadline || mqLeaseToken(*current) != token)
                 continue;
-            tr.ready.put(Slice::ref(seqKey(seq)), wire);
+            // An earlier erase in this loop may have changed the lease page.
+            tr.ready.put(Slice::ref(seqKey(seq)), Impl::stable(wire));
             tr.lease.erase(Slice::ref(seqKey(seq)));
             ++moved;
         }
