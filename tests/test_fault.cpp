@@ -228,7 +228,7 @@ TEST(powerCutsAfterADurabilityChangeOpenOnADurableCommit)
     tst::Scratch scratch("power-switch");
     const auto file = scratch.file();
     const auto cut = scratch.file("cut.db");
-    Env env = Env::configure().pageSize(4096).syncInterval(std::chrono::hours(1)).open(file);
+    Env env = Env::configure().pageSize(4096).pipelineCommits(false).syncInterval(std::chrono::hours(1)).open(file);
     State expect;
     for (int round = 0; round < 3; ++round)
         rewriteAll(env, round, expect);
