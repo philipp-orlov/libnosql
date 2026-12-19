@@ -5,7 +5,11 @@
 // nothing from the heap, a churning workload keeps the heap flat, and a
 // growing store keeps every slice it handed out valid.
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
 #include <malloc.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -33,7 +37,11 @@ struct Heap
 
 Heap heapNow()
 {
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#if defined(__APPLE__)
+    malloc_statistics_t m;
+    ::malloc_zone_statistics(nullptr, &m);  // every zone
+    return {m.size_in_use, m.size_allocated - m.size_in_use};
+#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
     const struct mallinfo2 m = ::mallinfo2();
     return {m.uordblks, m.fordblks};
 #else

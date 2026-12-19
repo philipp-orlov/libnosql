@@ -684,7 +684,6 @@ public:
         /// ErrorCode::OutOfMemory. A page it touches again is read back. In such
         /// a transaction a slice it returned may then read different bytes,
         /// though never unmapped memory; copy what you need across writes.
-        /// Off where the page size is below the system page size.
         Options& spillDirtyPages(bool on = true)
         {
             spillDirtyPages_ = on;

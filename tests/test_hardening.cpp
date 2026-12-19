@@ -5,7 +5,12 @@
 // tests) filesystem policy, preallocation and failure handling.
 
 #include <fcntl.h>
+#ifdef __linux__
 #include <linux/falloc.h>
+#endif
+#ifdef __APPLE__
+#include <sys/param.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -92,6 +97,16 @@ TEST(storeDescriptorDoesNotLeakIntoChildren)
     env.write([](Txn& txn) { txn.mainDb().put("key", "value"); });
     const std::string wanted = std::filesystem::canonical(scratch.file()).string();
     bool found = false;
+#ifdef __APPLE__
+    // No /proc: ask each open descriptor for its path.
+    for (int fd = 0; fd < ::getdtablesize(); ++fd) {
+        char path[MAXPATHLEN];
+        if (::fcntl(fd, F_GETPATH, path) != 0 || wanted != path)
+            continue;
+        found = true;
+        CHECK((::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+    }
+#else
     for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
         std::error_code ec;
         const auto target = std::filesystem::read_symlink(entry.path(), ec);
@@ -101,6 +116,7 @@ TEST(storeDescriptorDoesNotLeakIntoChildren)
         const int fd = std::stoi(entry.path().filename().string());
         CHECK((::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
     }
+#endif
     CHECK(found);
 }
 
@@ -125,7 +141,13 @@ TEST(growthReservesDiskBlocks)
     {
         const int fd = ::open(probe.c_str(), O_RDWR | O_CREAT, 0600);
         CHECK(fd >= 0);
+#if defined(__linux__)
         const bool supported = ::fallocate(fd, 0, 0, 1 << 20) == 0;
+#else
+        // No fallocate. On macOS the first msync allocates blocks for the whole
+        // file, and a full disk fails the commit's sync.
+        const bool supported = false;
+#endif
         ::close(fd);
         if (!supported)
             return;

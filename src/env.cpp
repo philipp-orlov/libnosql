@@ -720,8 +720,10 @@ Env Env::Options::open(const std::filesystem::path& path) const
     e->sealed = e->sealCapable && e->dura == Durability::Safe;
     if (e->sealed)
         e->metaUndo.resize(ps);
-    // A spilled buffer gives its memory back only as whole system pages.
-    e->spill = spillDirtyPages_ && ps >= os::systemPageSize();
+    e->spill = spillDirtyPages_;
+    // A spilled buffer gives its memory back only as whole system pages: a
+    // smaller one goes back to the buffer pool instead (TxnImpl::spill).
+    e->spillReleases = ps < os::systemPageSize();
     if (cacheReadChecksums_)
         e->validation.configure(ps, std::max<std::uint64_t>(maxSize_, 16 * ps), revalidateAfter_);
     e->writerCache = writerUsesReadCache_ && cacheReadChecksums_;

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -152,9 +153,12 @@ struct EnvImpl
     std::atomic<std::uint8_t> guessHalves[kGuessTrees] = {};
     std::uint64_t dirtyLimit = 256ull << 20;
     /// Write a transaction's pages out early rather than fail at dirtyLimit
-    /// (TxnImpl::spill). Off where a page is smaller than a system page: its
-    /// buffer's memory could not be handed back on its own.
+    /// (TxnImpl::spill).
     bool spill = true;
+    /// A page is smaller than a system page, so a spilled buffer's memory
+    /// cannot go back to the OS on its own: the spill hands the buffer back to
+    /// `buffers`, which gives back whole system pages once all their buffers are free.
+    bool spillReleases = false;
     std::atomic<std::uint64_t> dirtyBytes{0};
     std::atomic<std::uint64_t> spilledPages{0};    ///< EnvStats::spilledPages
     std::atomic<std::uint64_t> unspilledPages{0};  ///< EnvStats::unspilledPages
@@ -577,9 +581,21 @@ struct TxnImpl
     /// page number, with the buffer they left. Its memory went back to the OS
     /// but its address stays in `owned`, so a stale pointer still lands on
     /// mapped memory; touching the page again brings it back (unspill).
+    /// With EnvImpl::spillReleases the buffer went back to the pool instead,
+    /// and the entry holds releasedBuffer().
     PageTable spilled;
     std::vector<Page*> spillPool;    ///< spilled single-page buffers whose page was freed
     std::uint64_t spilledBytes = 0;  ///< of `owned`, not counted in dirtyBytes
+    /// spill() scratch under EnvImpl::spillReleases: the buffers it hands back to the pool.
+    std::vector<std::pair<Page*, unsigned>> spillGone;
+    /// The root transaction holds env->buffers (BufferPool::hold) since its first spill that handed buffers back.
+    bool holdsBuffers = false;
+    /// The value `spilled` holds for a page whose buffer went back to the pool. Never read through.
+    static Page* releasedBuffer() noexcept
+    {
+        static std::max_align_t mark;
+        return reinterpret_cast<Page*>(&mark);
+    }
     struct SpillCandidate
     {
         std::uint32_t age;  ///< touches since this buffer's last

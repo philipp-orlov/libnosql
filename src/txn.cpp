@@ -54,11 +54,16 @@ void TxnImpl::releaseResources()
         env->dirtyBytes.fetch_sub(bytes - spilledBytes, std::memory_order_relaxed);
     }
     owned.clear();
+    if (holdsBuffers) {
+        holdsBuffers = false;
+        env->buffers.unhold();
+    }
     spilledBytes = 0;
     if (!spilled.empty())
         spilled.release();  // a spilling transaction's table is not worth keeping
     spillPool.clear();
     spillList.clear();
+    spillGone.clear();
     // `pool` and `runPool` only ever hold buffers that are also in `owned`,
     // so dropping the references here is enough.
     pool.clear();
@@ -114,6 +119,7 @@ void TxnImpl::releaseResources()
     trim(occWritten);
     trim(spillPool);
     trim(spillList);
+    trim(spillGone);
     region.reset();
     seen.clear();
     parent = nullptr;
@@ -505,7 +511,7 @@ void TxnImpl::freePage(PageNo p, unsigned count)
     if (Page* buf = spilled.find(p)) {
         // Ours as well; only the bytes went to the file early.
         spilled.erase(p);
-        if (count == 1)
+        if (count == 1 && buf != releasedBuffer())
             spillPool.push_back(buf);
         for (unsigned k = 0; k < count; ++k)
             loose.push_back(p + k);
@@ -1295,7 +1301,7 @@ void commitNested(TxnImpl* t)
             // Likewise, but the buffer's memory went back: the file has the header.
             const Page* written = p->env->mapPage(*p->region, pgno);
             const unsigned n = isOverflow(written) ? ovPages(written) : 1u;
-            if (n == 1)
+            if (n == 1 && gone != TxnImpl::releasedBuffer())
                 p->spillPool.push_back(gone);
             p->spilled.erase(pgno);
             for (unsigned k = 0; k < n; ++k)
@@ -1681,21 +1687,67 @@ void TxnImpl::spill(std::uint64_t room)
     // so the least likely to be read back. Branch pages stay: nearly every
     // write descends through them, and they are a small share of any tree.
     // Recycled buffers first: no page uses them, so they need no write.
+    // With pages smaller than a system page (spillReleases), every such buffer
+    // goes back to the pool (spillGone), which gives its memory back once the
+    // other buffers in the same system pages are free too.
+    const bool release = env->spillReleases;
+    if (release) {
+        if (!root()->holdsBuffers) {
+            env->buffers.hold();
+            root()->holdsBuffers = true;
+        }
+        std::size_t idleBuffers = 0;
+        for (TxnImpl* a = this; a; a = a->parent)
+            idleBuffers += a->pool.size() + a->runPool.size();
+        spillGone.reserve(idleBuffers);  // the loop below then cannot throw
+    }
+    // On every way out, a throwing write included (those buffers are no longer
+    // counted in dirtyBytes): what spillGone gathered leaves `owned` (this
+    // transaction's or an ancestor's) and goes back to the pool.
+    struct HandBack
+    {
+        TxnImpl* t;
+        ~HandBack()
+        {
+            std::vector<std::pair<Page*, unsigned>>& gone = t->spillGone;
+            if (gone.empty())
+                return;
+            std::sort(gone.begin(), gone.end());
+            const auto byBuffer = [](const auto& x, const auto& y) { return x.first < y.first; };
+            for (TxnImpl* a = t; a; a = a->parent)
+                a->owned.erase(std::remove_if(a->owned.begin(), a->owned.end(),
+                                              [&](const std::pair<Page*, unsigned>& o) {
+                                                  return std::binary_search(gone.begin(), gone.end(), o, byBuffer);
+                                              }),
+                               a->owned.end());
+            t->env->buffers.release(gone.data(), gone.size());
+            gone.clear();
+        }
+    } handBack{this};
     std::uint64_t idle = 0;
     for (TxnImpl* a = this; a; a = a->parent) {
         const std::size_t one = env->buffers.allocationSize(1);
         for (Page* buf : a->pool) {
+            if (release) {
+                spillGone.emplace_back(buf, 1u);
+                continue;
+            }
             os::discardMemory(buf, one);
             a->spillPool.push_back(buf);
         }
         idle += a->pool.size() * one;
-        a->spilledBytes += a->pool.size() * one;
+        if (!release)
+            a->spilledBytes += a->pool.size() * one;
         a->pool.clear();
         for (const auto& [buf, n] : a->runPool) {
             const std::size_t held = env->buffers.allocationSize(n);
-            os::discardMemory(buf, held);
+            if (release) {
+                spillGone.emplace_back(buf, n);
+            } else {
+                os::discardMemory(buf, held);
+                a->spilledBytes += held;
+            }
             idle += held;
-            a->spilledBytes += held;
         }
         a->runPool.clear();
     }
@@ -1725,6 +1777,8 @@ void TxnImpl::spill(std::uint64_t room)
         freed +=
             env->buffers.allocationSize(isOverflow(list[take].buf) ? ovPages(list[take].buf) : 1u);
     list.resize(take);
+    if (release)
+        spillGone.reserve(spillGone.size() + take);
     std::sort(list.begin(), list.end(),
               [](const SpillCandidate& x, const SpillCandidate& y) { return x.pgno < y.pgno; });
     std::uint64_t pages = 0;
@@ -1745,10 +1799,15 @@ void TxnImpl::spill(std::uint64_t room)
             os::writeAt(env->fd, p * std::uint64_t(ps), buf, bytes);
         }
         const std::size_t held = env->buffers.allocationSize(n);
-        os::discardMemory(buf, held);
         a->dirty.erase(p);
-        a->spilled.set(p, buf);
-        a->spilledBytes += held;
+        if (release) {
+            a->spilled.set(p, releasedBuffer());
+            spillGone.emplace_back(buf, n);  // reserved: cannot throw
+        } else {
+            os::discardMemory(buf, held);
+            a->spilled.set(p, buf);
+            a->spilledBytes += held;
+        }
         env->dirtyBytes.fetch_sub(held, std::memory_order_relaxed);
         pages += n;
     }
@@ -1772,11 +1831,26 @@ Page* TxnImpl::unspill(PageNo p)
     const unsigned n = isOverflow(written) ? ovPages(written) : 1u;
     const std::size_t held = env->buffers.allocationSize(n);
     chargeDirty(env, held);
+    const bool released = buf == releasedBuffer();
+    if (released) {
+        // Its buffer went back to the pool at the spill: take one again,
+        // counted in dirtyBytes from when it is in `owned`.
+        buf = env->buffers.acquire(n);
+        try {
+            owned.emplace_back(buf, n);
+        } catch (...) {
+            env->buffers.release(buf, n);
+            throw;
+        }
+        env->dirtyBytes.fetch_add(held, std::memory_order_relaxed);
+    }
     std::memcpy(buf, written, std::size_t(n) * env->pageSize);
     spilled.erase(p);
     dirty.set(p, buf);
-    spilledBytes -= held;
-    env->dirtyBytes.fetch_add(held, std::memory_order_relaxed);
+    if (!released) {
+        spilledBytes -= held;
+        env->dirtyBytes.fetch_add(held, std::memory_order_relaxed);
+    }
     env->unspilledPages.fetch_add(n, std::memory_order_relaxed);
     env->spillExhausted = false;
     touch(buf, n);

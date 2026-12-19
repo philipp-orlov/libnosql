@@ -131,6 +131,33 @@ void BufferPool::purge() noexcept
     settle();
 }
 
+void BufferPool::hold() noexcept
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    ++holds_;
+}
+
+void BufferPool::unhold() noexcept
+{
+    bool touched;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (--holds_)
+            return;
+        // The slabs kept mapped meanwhile: unmapped by the next settle.
+        for (Slab* s : slabs_) {
+            if (!s->live && !s->claims && !s->isTouched) {
+                s->isTouched = true;
+                s->nextTouched = touched_;
+                touched_ = s;
+            }
+        }
+        touched = touched_ != nullptr;
+    }
+    if (touched)
+        settle();
+}
+
 Page* BufferPool::carve(int c)
 {
     Slab* s = open_[c] ? open_[c] : newSlab(c);
@@ -276,7 +303,8 @@ bool BufferPool::collect(SettleBatch& batch) noexcept
 {
     batch.runCount = batch.unmapCount = 0;
     while (Slab* s = touched_) {
-        if (!s->live) {
+        // Held (hold()): an unused slab stays mapped, and only its free buffers' memory goes.
+        if (!s->live && !holds_) {
             if (s->claims)   // a settle in another thread still discards in it; its restore() re-touches it
             {
                 touched_ = s->nextTouched;

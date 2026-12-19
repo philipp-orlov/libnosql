@@ -35,7 +35,7 @@ in the "Terminology" section of `docs/design.md`.
   Branch pages stay in memory, so a transaction whose branch pages alone fill
   the budget, or a single value larger than it, still fails with
   `ErrorCode::OutOfMemory`, as every write past the budget does with
-  `spillDirtyPages(false)` or a page size below the system page size. Zero
+  `spillDirtyPages(false)`. Zero
   disables the limit. In a transaction that has spilled, a slice it returned
   earlier may read different bytes after a later write (never unmapped memory),
   so copy what must survive the next write. Spilled pages cost one more write
@@ -93,6 +93,11 @@ in the "Terminology" section of `docs/design.md`.
   `fallocate` when the file grows, so a full disk is an `IoError` at growth rather
   than a fault later; the file then occupies its whole size on disk. Turn it off
   for a sparse file. Filesystems without `fallocate` are tolerated silently.
+  macOS has no `fallocate`, and `preallocate()` does nothing there. APFS gives a
+  mapped file its blocks when the pages are flushed, and the first flush
+  allocates the whole file. A full disk fails the commit's sync with
+  `ErrorCode::IoError`; the handle then refuses work, and the store reopens on
+  its last commit.
 
 ## Simplifications, with reasoning
 

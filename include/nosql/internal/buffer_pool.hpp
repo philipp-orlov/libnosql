@@ -57,6 +57,11 @@ public:
     void release(const std::pair<Page*, unsigned>* items, std::size_t count) noexcept;
     /// Gives every kept buffer back to the OS.
     void purge() noexcept;
+    /// While held, a slab with no buffer in use stays mapped; the memory of its
+    /// free buffers still goes back to the OS. A spilling transaction holds the
+    /// pool, so a stale pointer into a buffer it handed back lands on mapped memory.
+    void hold() noexcept;
+    void unhold() noexcept;
 
     std::size_t retainedBytes() const noexcept
     {
@@ -123,6 +128,7 @@ private:
     std::size_t system_page_ = 4096;
     std::size_t cap_ = 0;
     std::size_t retained_ = 0;
+    unsigned holds_ = 0;  ///< hold() calls not yet matched by unhold()
 };
 
 }  // namespace nosql::internal

@@ -513,6 +513,50 @@ TEST(spillingOffFailsAtTheBudget)
     CHECK_EQ(env.stats().dirtyBytes, 0u);
 }
 
+/// A page smaller than a system page spills too: its buffer goes back to the
+/// pool instead of giving its memory back alone. In nested and aborted
+/// transactions as well, and the store reopens on what was committed. A
+/// larger budget: at 1 KiB a page, the branch pages of this workload, which
+/// never spill, leave too little of kLimit to spill into.
+TEST(pagesSmallerThanASystemPageSpill)
+{
+    constexpr std::uint64_t limit = 4 * kLimit;
+    tst::Scratch scratch("spill-small-pages");
+    State expect;
+    std::uint64_t peak = 0;
+    {
+        Env env = Env::configure()
+                      .pageSize(1024)
+                      .sync(Durability::None)
+                      .dirtyLimit(limit)
+                      .open(scratch.file());
+        env.write([&](Txn& txn) {
+            churn(env, txn, expect, 11, 30000, &peak);
+            txn.nested([&](Txn& child) { churn(env, child, expect, 12, 10000, &peak); });
+            State lost = expect;
+            CHECK_THROWS(txn.nested([&](Txn& child) {
+                churn(env, child, lost, 13, 10000, &peak);
+                throw Error(ErrorCode::InvalidArgument, "abort");
+            }),
+                         ErrorCode::InvalidArgument);
+            CHECK(contentsOf(txn) == expect);
+        });
+        CHECK(env.stats().spilledPages > 0u);
+        CHECK(env.stats().unspilledPages > 0u);
+        CHECK_EQ(env.stats().dirtyBytes, 0u);
+        env.read([&](Txn& txn) {
+            checkIntegrity(txn);
+            CHECK(contentsOf(txn) == expect);
+        });
+    }
+    CHECK(peak <= limit);
+    Env env = Env::configure().readOnly().open(scratch.file());
+    env.read([&](Txn& txn) {
+        checkIntegrity(txn);
+        CHECK(contentsOf(txn) == expect);
+    });
+}
+
 int main()
 {
     return tst::runAll("spill");
