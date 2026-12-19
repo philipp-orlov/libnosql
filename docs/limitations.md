@@ -46,7 +46,7 @@ in the "Terminology" section of `docs/design.md`.
   database that owns its disk rather than a budget). Exceeding it raises
   `ErrorCode::MapFull`; the store stays consistent on its last good commit.
   Raise it by reopening — it is not baked into the file.
-* **Little-endian metadata, opaque user bytes.** Format 7 fields are explicitly
+* **Little-endian metadata, opaque user bytes.** Store format fields are explicitly
   little-endian. User values and integer keys written as native object bytes are
   not automatically converted. Big-endian runtime is not yet validated.
   Store formats 7 to 9 are supported (format 8 once a store uses `PrefixKeys`, format 9 once it has made a sealed commit).
@@ -126,7 +126,7 @@ in the "Terminology" section of `docs/design.md`.
   free-tree pages in proportion to its size until the pages are reused, and a
   commit that itself retires many pages writes many chunks; that cost is the
   commit's own, not the store's history.
-* **Deferred free metadata is bounded.** Format 7 persists at most 26 late free-page
+* **Deferred free metadata is bounded.** The store format persists at most 26 late free-page
   numbers in Meta. Exceeding that bound fails the commit and requires reopen;
   the pages are never silently discarded after an acknowledged commit.
 * **Overflow runs longer than one page are only reclaimed as whole runs, and a
@@ -196,7 +196,7 @@ strike against it; libsql adds one on top), the storage-engine-level gaps are re
   `EnvStats::rolledBackTxn`, where without the option the damage would surface as
   `Corrupted` on the read that meets it. Older commits are not affected. Check
   `rolledBackTxn` after opening if a lost newest commit must not go unnoticed.
-* **Checksum verification has a read cost.** Format 7 verifies leaf/branch XXH3-64 hashes
+* **Checksum verification has a read cost.** The store verifies leaf/branch XXH3-64 hashes
   and whole-overflow-run hashes on every committed-page access by default.
   `cacheReadChecksums()` opts readers into an environment-wide bitmap of
   successful checks that the writer keeps exact for its own writes and that is

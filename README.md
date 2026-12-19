@@ -140,7 +140,7 @@ tar -cf - CMakeLists.txt cmake include src tests examples tools | \
 container such as `std::vector<Slice>`, `std::array<Slice, N>` or a C array.
 Container forwarding does not allocate or copy the input. A null pointer is
 valid only with a zero count. Rebuild consumers after this API change; persisted
-format-7 bytes and checksum values are unchanged.
+store bytes and checksum values are unchanged.
 
 ## Testing
 
@@ -204,7 +204,7 @@ checksum; what is given up is the check on bytes handed to the caller, as for
 readers. The bitmap costs one bit
 per page number of `maxSize` (2 MiB for the 64 GiB default at 4 KiB pages,
 capped at 4 MiB); pages beyond the cap verify on every access. The default keeps
-every-read verification. This option does not change format-7 files, checksum
+every-read verification. This option does not change store files, checksum
 values, durability, or replication.
 
 ### Transactions

@@ -1,6 +1,7 @@
-# On-disk Format 7
+# On-disk Format
 
-Format 7 is the only store format this code reads or writes. It uses independently
+This build reads and writes store formats 7 to 9; a new store reaches format 9 with
+its first sealed commit. Format 7 is the base. It uses independently
 implemented XXH3-64 checksums, little-endian metadata,
 a separate catalog, a free list kept in leaf-sized chunks under 16-byte keys,
 entry counts in every branch slot, and a meta record that also carries a small
@@ -47,8 +48,9 @@ Segment index rows embed the Meta record, so the replication version moved
 with format 7; the blob-index version did not change, so a "5" next to "blob
 index" is not a stale store format.
 
-`nosql compact source.db compacted.db` builds a separate format-7 store with
-new store/commit identities. It does not copy archives or convert application
+`nosql compact source.db compacted.db` reads a store of format 7 to 9 and builds a
+separate store at format 7 (8 when it holds a `PrefixKeys` tree) with
+new store/commit identities; its first sealed commit raises it to format 9. It does not copy archives or convert application
 schemas. Replication restarts from a fresh snapshot of the compacted store.
 
 All format-owned integer fields use little-endian encoding through `Little<T>`,
@@ -217,7 +219,7 @@ API. Large overflow reads therefore checksum the whole run. With the explicit
 `cacheReadChecksums()` option, read-only transactions cache successful page/run
 checks in a bounded bitmap. Later accesses may miss external corruption until
 another transaction or an explicit integrity check. The default does not cache
-checks. This is a runtime policy only; format-7 bytes and checksum values are unchanged.
+checks. This is a runtime policy only; store bytes and checksum values are unchanged.
 
 The node limit is `((pageSize - 24) / 2) & ~3` (2036 at 4 KiB); key limits and
 node header sizes are unchanged. Overflow allocation rounds `16 + valueBytes + 8`

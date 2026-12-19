@@ -701,7 +701,7 @@ strict validation. This detection tradeoff is why caching is opt-in.
 
 ## Compaction and Optional Layers
 
-`compact(src, dst)` opens a format-7 source read-only and streams its main and
+`compact(src, dst)` opens a source of format 7 to 9 read-only and streams its main and
 named trees through `BulkFile`/`BulkTree`. It retains one page per active tree
 level and chunks overflow values, rather than buffering a destination transaction.
 It builds a new catalog, checks the result, synchronizes it and atomically

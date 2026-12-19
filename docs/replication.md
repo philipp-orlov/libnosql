@@ -1,7 +1,7 @@
 # Replication
 
 Replication ships committed page images from a primary to a closed replica.
-Only store format 7 is supported; bundles and segments carry their own
+Store formats 7 to 9 are supported; bundles and segments carry their own
 version field (6), which is independent of the store format. The public interface is
 [replication.hpp](../include/nosql/replication.hpp); wire declarations are in
 [replication_format.hpp](../include/nosql/internal/replication_format.hpp).
@@ -57,7 +57,7 @@ bootstrap, delta apply, retention-gap and fresh-base recovery example.
 ## Bundle Format
 
 The `BundleHeader` is **72 bytes**, with `magic[16]` containing
-`REP-NOSQL-ORLOV` and bundle version 5 (`kReplicationVersion`, not the store format). It is followed by:
+`REP-NOSQL-ORLOV` and bundle version 6 (`kReplicationVersion`, not the store format). It is followed by:
 
 - A 32-byte `BundleIdentity`: 16-byte store ID and 16-byte base commit ID.
 - `pageCount` records, each a 24-byte `PageRecord` and one page image.
