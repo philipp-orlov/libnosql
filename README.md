@@ -1,16 +1,10 @@
 # libnosql
 
-A single-file, embedded, ACID key/value store in C++17.
+An embedded, ACID key/value store in C++17. It keeps everything in one file and needs no write-ahead log.
 
-**Format 7:** little-endian metadata, in-tree XXH3-64 page/run checksums, a separate database catalog,
-persistent identities, deferred free-page state, a free list kept in leaf-sized chunks, entry counts
-in every branch slot, and a meta page that carries a small free-list entry and the roots of recently
-written sub-databases. Pages are 1 KiB to 64 KiB. Formats 7 to 9 are supported (a store moves to format 8 when it first uses `PrefixKeys`, to 9 with its first sealed commit); any other file is rejected
-as incompatible rather than misread (replication bundles and segments moved to version 6 with it).
-`nosql compact source.db compacted.db` builds a separate compacted store;
-archives must be handled separately and physical replication restarts from a new base.
-`Blob::storedChecksum()` returns the 64-bit digest; use
-`hasChecksum()` to distinguish a header-only rebuild from a known checksum.
+On one Apple M4 Pro core it reads 1.3 million random keys each second and scans 80 million entries each second.
+Every page is checksummed. Eight readers beside a committing writer reach 8.7 million lookups each second.
+[Numbers](#numbers) lists the full results and the commands that produce them.
 
 * **Copy-on-write B+tree, no write-ahead log.** A commit writes new pages
   where nothing old points, flushes them, then flips a meta page. There is no
@@ -26,7 +20,24 @@ archives must be handled separately and physical replication restarts from a new
   dead-lettering, transactional end to end.
 * **Optional replication**: ship a commit's changed pages to a replica, which
   applies them with no tree work at all.
-* **Linux and Windows**, 64-bit.
+* **Linux, macOS and Windows**, 64-bit.
+
+**File format 9.** A new store reaches format 9 with its first commit, because sealed commits
+under `Durability::Safe` are the default. This build also opens formats 7 and 8, and it rejects
+any other file as incompatible rather than misreading it.
+
+* **Format 7** is the base: little-endian metadata, in-tree XXH3-64 page and run checksums,
+  a separate database catalog, persistent identities, deferred free-page state, a free list
+  kept in leaf-sized chunks, entry counts in every branch slot, and a meta page that carries
+  a small free-list entry and the roots of recently written sub-databases.
+* **Format 8** is where a store moves when it first uses `PrefixKeys`.
+* **Format 9** adds sealed meta pages: the meta page lists the pages its commit wrote, so a
+  commit needs one device flush, not two.
+* Pages are 1 KiB to 64 KiB. Replication bundles and segments have their own version, 6.
+* `nosql compact source.db compacted.db` builds a separate compacted store. Archives must be
+  handled separately, and physical replication restarts from a new base.
+* `Blob::storedChecksum()` returns the 64-bit digest. Use `hasChecksum()` to tell a
+  header-only rebuild from a known checksum.
 
 ```cpp
 #include "nosql/nosql.hpp"
@@ -131,90 +142,11 @@ Container forwarding does not allocate or copy the input. A null pointer is
 valid only with a zero count. Rebuild consumers after this API change; persisted
 format-7 bytes and checksum values are unchanged.
 
-## Testing in CI/CD
+## Testing
 
-The suite is plain CTest: no external test framework, no fixtures to install,
-no network, and every case cleans up its own scratch directory under the
-system temp path. `ctest` exits non-zero if anything fails, so a pipeline
-needs nothing more than the three commands above.
-
-Twenty-eight test binaries are registered in a full build, each with a 900-second timeout
-(the `mq`, `mqsteady`, replication and `tar` entries exist only when their subsystem
-is built):
-
-| test | what it covers |
-|---|---|
-| `basic` | open/put/get/erase, page-size handling, `Append` bulk loads |
-| `env` | option validation, growth, reopening, compaction, sync modes |
-| `cursor` | positioning, ranges, erase-while-iterating, re-anchoring |
-| `named` | sub-databases, flags, directory hiding, drop |
-| `nested` | savepoints, deep nesting, abort semantics |
-| `overflow` | large values, overflow runs, reclaim of runs |
-| `reclaim` | free list, GC rules, drop returning pages, free-list runs, `shrink()` with and without a reader open |
-| `steady` | long-run plateau: page count and file size stop moving |
-| `memory` | allocation-free warm reuse, slab page buffers, bounded scratch, mapping ownership and allocation failures |
-| `allocbudget` | zero heap allocations per warm transaction, a flat heap across churn rounds, slices that survive a growth |
-| `mvcc` | snapshot isolation, readers versus writer, reader pinning, waiting writers served within a bounded number of commits |
-| `torture` | randomized operation mixes checked against a `std::map` oracle (open-ended: `fuzz/fuzz_ops.cpp`, every tree flavour, nested and optimistic transactions, spills, shrinks, reopens and compactions) |
-| `stress` | everything at once, for the thread sanitizer: a spilling writer, optimistic group commits and `shrink()` while readers check every snapshot and hold slices into it |
-| `optimistic` | `OptimisticTxn`: conflict detection, retries, group commit, escalation |
-| `separators` | shortest branch separators at splits, rebalances and bulk loads |
-| `pipeline` | pipelined `Safe` commits: visibility only once durable, failure handling |
-| `spill` | transactions many times `dirtyLimit`: same pages as unbounded, nested commit and abort, cursors and arguments across a spill, coldest pages first, trees of mostly branch pages, values of half the budget, commits whose free list passes it, `shrink()` under a budget |
-| `corrupt` | pages that pass their checksum but lie about their layout: opening, reading and writing must end in an `Error`, never a stray read or write (fuzzing: `NOSQL_BUILD_FUZZERS`, `fuzz/fuzz_pages.cpp`) |
-| `prefix` | `DbFlags::PrefixKeys`: the same contents as a plain tree in fewer leaves and branch pages, shared suffixes in reverse order, seeks and scans, nesting, compaction, the format version |
-| `power` | every write and flush recorded and replayed: at each point, images that keep any subset of the unflushed sectors must open whole on a committed snapshot no older than the last one reported durable, in every durability mode, spilling and shrinking commits included (open-ended: `fuzz/fuzz_power.cpp`, workloads the fuzzer picks) |
-| `mq` | queue semantics: FIFO, leases, redelivery, dead-lettering |
-| `mqsteady` | queues under sustained send/receive: no unbounded growth |
-| `replication` | checkpoints, base images, bundle format, apply, divergence |
-| `replicationtorture` | randomized workloads: a replica must match the primary exactly (open-ended: `fuzz/fuzz_replication.cpp`, segments and bundles damaged, swapped and applied out of order) |
-| `fault` | deterministic I/O and partial-write failures around commit/apply/compaction; power cuts at each step of a `NoMetaSync` commit and of a `Lazy`/`None` sync |
-| `format` | little-endian bytes, 64-bit page/run hashes, catalog separation, compaction and unsupported-format rejection |
-| `checksum` | golden digests, independent reference equality, streaming splits, alignment and concurrency |
-| `tar` | the `BlobStorage` side-car archive and its index |
-| `hardening` | owner-only file creation, symlink refusal, close-on-exec, network-filesystem detection, preallocation and disk-full at growth, truncation behind the process, handles poisoned by a failed sync or commit barrier, `MapFull` not poisoning, shared handles |
-
-### Useful invocations
-
-The `--test-dir` examples below require CMake 3.20 or newer. With CMake 3.16,
-use `cmake -E chdir build ctest ...` as above.
-
-```sh
-ctest --test-dir build --output-on-failure          # the default gate
-ctest --test-dir build -j8                          # tests are independent
-ctest --test-dir build -R 'basic|cursor|named'      # fast subset for PRs
-ctest --test-dir build -E 'torture|steady'          # skip the long ones
-ctest --test-dir build -R torture --repeat until-fail:50   # flake hunting
-ctest --test-dir build --output-junit results.xml   # CMake 3.21+, for reports
-```
-
-`steady` and `torture` are the long-running ones (a few seconds in Release,
-considerably more under sanitizers); the rest finish in well under a second.
-
-### Sanitizers
-
-`NOSQL_ENABLE_ASAN=ON` puts `-fsanitize=address,undefined` on the library's
-`PUBLIC` interface, so everything linking it is instrumented too. Thread
-sanitizer has no dedicated option because it must not be combined with ASan;
-pass the flags directly (`-DCMAKE_CXX_FLAGS=-fsanitize=thread
--DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread`). Under sanitizers set
-`ASAN_OPTIONS=detect_leaks=1` and `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`.
-
-### Notes for pipeline authors
-
-* Tests write to the system temp directory, so a container needs a writable
-  `TMPDIR` — the default is fine, a read-only root filesystem is not.
-* Nothing binds a port and nothing shares state between cases, so `ctest -j`
-  is safe up to the parallelism the disk can take.
-* `steady` asserts on page counts and file sizes; it is the test to watch for
-  a regression in allocation or reclamation, and it is deterministic.
-* `torture` is randomized but seeded, so a failure reproduces exactly.
-* Under sanitizers, raise `--timeout` (the per-test default here is 900s) and
-  expect the suite to take an order of magnitude longer.
-* To smoke-test the examples in the same pipeline, run
-  `./build/examples/example_quickstart` in a scratch directory; each example
-  is self-contained, and a library error propagates out of `main` as an
-  uncaught exception, so a broken build fails the step.
+The suite is plain CTest with no external framework: `ctest` above is the whole gate.
+[docs/testing.md](docs/testing.md) lists each test binary, useful invocations,
+sanitizer builds and notes for CI pipelines.
 
 ## The API in one page
 
@@ -234,7 +166,7 @@ default, so `nosql::Env store("app.db")` works too.
 | `createIfMissing(b)` | on | |
 | `errorIfExists(b)` | off | fail if the file is already there. |
 | `fileMode(mode)` | 0600 | permission bits of a store file this open creates (POSIX, applied exactly whatever the umask); an existing file keeps its mode. |
-| `preallocate(b)` | on | `fallocate` when the file grows, so a full disk is an `IoError` at growth instead of a fault later; the file then occupies its whole size on disk. |
+| `preallocate(b)` | on | `fallocate` when the file grows, so a full disk is an `IoError` at growth instead of a fault later; the file then occupies its whole size on disk. No effect on macOS, where a full disk fails the commit's sync with an `IoError` (see `docs/limitations.md`). |
 | `allowNetworkFilesystem(b)` | off | NFS, SMB, FUSE and similar are refused with `ErrorCode::Unsupported` (Linux): `flock` is not dependable there and remote truncation arrives as SIGBUS. |
 | `sync(Durability)` | `Durability::Safe` | see below. |
 | `sealedCommits(b)` | on | under `Safe`, one device flush per commit instead of two: the meta page lists the pages the commit wrote, and a store being opened takes it only if they are all there. About half the commit latency; raises the store to format 9. Off: two flushes, as before. See `docs/design.md`, "Sealed commits". |
@@ -675,8 +607,8 @@ Things worth knowing before relying on it:
 
 * Capture is **off by default** and roughly doubles the bytes a commit writes.
 * Bundle metadata is little-endian and page-size specific. User payload bytes
-  are not schema-converted. The store must be format 7; bundles and segments carry
-  their own version (6), independent of the store format.
+  are not schema-converted. Bundles and segments carry their own version (6),
+  independent of the store format (7 to 9).
 * `applyBundle` needs the replica **closed** — it takes the same exclusive
   lock opening the store does — and validates the whole bundle before writing
   a temporary replacement. It copies the entire replica, applies pages to the
@@ -728,8 +660,8 @@ Disposing a write transaction without `Commit()` aborts it; `Nested()` gives a c
 
 ## Design
 
-Shadow paging, as in LMDB. `docs/design.md` has the full write-up; the short
-version:
+Shadow paging with two alternating meta pages. `docs/design.md` has the full write-up;
+the short version:
 
 * Pages 0 and 1 are meta pages, each checksummed; a meta is always written into
   the one not holding the newest durable meta. Open picks the newest one that
@@ -761,67 +693,55 @@ implement and test, in dependency order, and the fault-injection hooks the tests
 
 ## Numbers
 
-The benchmarks are off by default; configure with `-DNOSQL_BUILD_BENCHMARKS=ON`.
+Measured on an Apple M4 Pro (12 cores, 24 GiB, macOS 26, Apple clang 21, Release).
+The store holds 500,000 entries with 100-byte values and 4 KiB pages.
+Each figure is the median of three repetitions. Commits skip fsync (`--sync none`),
+except the durable commit.
 
-`benchmarks/bench_kv` runs a fixed set of workloads and reports, per workload,
-the median ns/op over several repetitions together with the heap allocations,
-the allocator footprint change and the page faults the last repetition made.
-`benchmarks/bench_checksum` measures page verification per page size. Both
-write JSON or CSV with `--json` / `--csv`, take `--only name,name` to pick
-workloads, and are meant to be run pinned to a core in Release:
+| workload | result |
+|---|---:|
+| random get, one transaction | 0.77 µs · 1.3M/s |
+| random get, with the read cache | 0.38 µs · 2.7M/s |
+| missing key, with the read cache | 73 ns · 13.8M/s |
+| ordered scan | 12.6 ns per entry · 80M entries/s · 8.6 GiB/s |
+| bulk load, one transaction | 84 ns per entry · 11.9M/s · 1.1 GiB/s |
+| random insert, 1,000 per commit | 1.1 µs · 900k/s |
+| commit of one put | 1.9 µs · 525k commits/s |
+| durable commit of one put (`Safe`, drive cache flushed) | 3.0 ms · 333 commits/s |
+| read of a 64 KiB value | 2.1 µs · 29 GiB/s |
+| 8 readers beside a committing writer | 115 ns per lookup · 8.7M lookups/s |
+| 4 readers beside a committing writer, with the read cache | 101 ns per lookup · 9.9M lookups/s |
+| optimistic transactions, 8 threads, 50 µs of work each | 119k txn/s · 6.2x one writer slot |
+| page checksum (XXH3-64, NEON) | 4 KiB in 101 ns · 38 GiB/s |
+
+Page verification is most of the cost of a point lookup. The opt-in read cache
+(`cacheReadChecksums()`, `--cache`) skips it for pages the process already checked.
+A durable commit waits for the drive: on macOS, `F_FULLFSYNC` empties the drive's
+write cache, so a commit survives power loss. Put many writes in one commit.
+
+The benchmarks are off by default. Configure with `-DNOSQL_BUILD_BENCHMARKS=ON`.
+`bench_kv` reports, for each workload, the median ns/op together with the heap allocations,
+the allocator footprint change and the page faults of the last repetition.
+`bench_checksum` measures page verification for each page size.
+Both write JSON or CSV with `--json` or `--csv`, and `--only name,name` picks workloads.
+On Linux, pin a run to one core with `taskset -c 2`. Readers need their own cores.
 
 ```sh
-taskset -c 2 ./build/benchmarks/bench_kv --entries 500000
-taskset -c 2 ./build/benchmarks/bench_kv --entries 500000 --cache
-taskset -c 2 ./build/benchmarks/bench_kv --sync safe --only commit
-./build/benchmarks/bench_kv --threads 8 --only readers      # readers need their own cores
+./build/benchmarks/bench_kv --entries 500000
+./build/benchmarks/bench_kv --entries 500000 --cache
+./build/benchmarks/bench_kv --sync safe --only commit
+./build/benchmarks/bench_kv --threads 8 --only readers
+./build/benchmarks/bench_optimistic
 ```
 
-The tables below are from other machines and were not reproduced on the current
-development host; `docs/design.md`, "Measurements", has fresh figures from a Jetson
-board with the same tools.
-
-On a 2.1 GHz Xeon Gold 6252 (AVX2, GCC 13.3, Release, one pinned core; 500,000
-entries, 100-byte values, 4 KiB pages; `--sync none`), before and after the
-work described below:
-
-| workload | before | after | after, `--cache` |
-|---|---:|---:|---:|
-| random get, one transaction per lookup | 2,259 ns | 2,131 ns | 1,511 ns |
-| random get, one transaction | 2,239 ns | 1,801 ns | 1,064 ns |
-| 64 KiB overflow get | 12.4 µs | 11.7 µs | 0.19 µs |
-| commit of 1 put, fresh store, no fsync | 7.65 µs | 4.49 µs | 4.53 µs |
-| commit of 10 puts, fresh store, no fsync | 11.7 µs | 8.1 µs | 9.8 µs |
-| commit of 1 put on the loaded store (500k entries, churned free list) | 141 µs | 12.7 µs | 6.2 µs |
-| random get, 8 reader threads beside a committing writer, 12 cores | 411 ns | 433 ns | 243 ns |
-| 100-entry range, one transaction each, heap allocations | 3 | 2 | 2 |
-
-The commit figures come from three changes: commit identities are drawn from a
-seeded generator rather than `std::random_device` (which cost about 2.5 µs per
-commit), the dirty-page table walks only its occupied slots rather than the
-capacity a pooled transaction inherited from an earlier bulk load, and the
-free list is chunked so a small commit rewrites one leaf node instead of the
-whole retired-page array. Page verification is the other half of a point
-lookup's cost; the read cache removes it for pages the process has already
-checked. `baseline 10000 100 3` still emits a seeded CSV baseline for
-safe batched writes. Benchmark the intended workload before drawing speed
-conclusions.
-
-The opt-in read cache reduced CPU-0 random gets from 714 ms to 291 ms (about 2.5x)
-for 500,000 entries with 100-byte values and 4 KiB pages; CPU 0 is a Cortex-A725.
-On Cortex-X925 CPU 5, strict reads
-took 367 ms and cached reads 201 ms. Scans and writes gain little because they
-do not repeatedly verify the same committed pages in a read-only transaction.
-These are representative individual runs, not cross-machine comparisons.
-Switching the digest from XXH64 to XXH3-64 with a six-NEON-plus-two-scalar kernel
-cut strict X925 reads from 464 ms to 367 ms; the A725, whose scalar multiplier
-already ran XXH64 at 15 GB/s, is unchanged within noise. Compare policies on the
-same core (the example targets are named `example_<name>`, the binaries are
-`bench`, `baseline`, `mq` and so on):
+The example targets are named `example_<name>`; the binaries are `bench`, `baseline`, `mq` and so on.
+`bench` compares read-validation policies on the same core, and `baseline 10000 100 3` emits a
+seeded CSV baseline for safe batched writes. Benchmark the intended workload before you draw
+speed conclusions.
 
 ```sh
-taskset -c 0 ./build/examples/bench 500000 100 4096 every-read
-taskset -c 0 ./build/examples/bench 500000 100 4096 transaction
+./build/examples/bench 500000 100 4096 every-read
+./build/examples/bench 500000 100 4096 transaction
 ```
 
 ## Running for a long time

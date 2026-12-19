@@ -550,10 +550,14 @@ durable or visible, so the early write is as safe as the one at commit, and the
 `power` suite replays power cuts through spilling commits. The buffer's memory
 goes back to the OS (`discardMemory`) but its address stays owned, so a stale
 pointer still reads mapped memory; the write's own key and value are copied first
-in case they point into one, and open cursors re-anchor. A spilled page touched
-again is read back, verified, into the same buffer under the same page number
-(`unspill`), so a spilling transaction lays out exactly the pages an unbounded one
-would; one that is freed, by the transaction or by an aborted child, is free at
+in case they point into one, and open cursors re-anchor. Where a page is smaller
+than a system page (16 KiB on Apple silicon), a buffer's memory cannot go back on
+its own: the spill hands the buffer back to the buffer pool, which gives back whole
+system pages once all their buffers are free, and holds every slab mapped until the
+transaction ends, so a stale pointer still reads mapped memory. A spilled page touched
+again is read back, verified, into the same buffer (or, after a hand-back, a new one)
+under the same page number (`unspill`), so a spilling transaction lays out exactly
+the pages an unbounded one would; one that is freed, by the transaction or by an aborted child, is free at
 once like any dirty page. At commit, spilled pages join the runs that are flushed,
 invalidated in the validation cache and captured for shipping. Past the budget
 with spilling off, or with nothing left to spill, a write fails with
@@ -745,57 +749,40 @@ commit. Database replication does not include archive payloads.
 
 ## Measurements
 
-Measured on 2026-09-29 on the development host: a Jetson board (8 ARMv8
-cores, `schedutil` governor, power mode MAXN), Ubuntu 20.04, GCC 9.4, Release, eMMC
-storage, one core pinned with `taskset -c 2`, 500,000 entries of 100-byte values,
-4 KiB pages, one run each (no repetitions, so treat differences under about 10%
-as noise). The checksum backend was the in-tree NEON kernel.
+Measured on 2026-12-19 on an Apple M4 Pro (12 cores, 24 GiB), macOS 26, Apple clang 21,
+Release, APFS on the internal SSD: 500,000 entries of 100-byte values, 4 KiB pages,
+the in-tree NEON checksum kernel. The README's "Numbers" section has the `bench_kv`
+results of the same session.
 
-| `bench` example | Every-read | Transaction cache |
+| `bench` example | every read | transaction cache |
 |---|---:|---:|
-| random get, 500,000 lookups | 1,179 ms (424 k/s) | 693 ms (721 k/s) |
-| ordered scan | 31.0 ms | 25.8 ms |
-| random overwrite (1 txn) | 541 ms | 532 ms |
-| durable commits (fsync each), 200 commits | 1,048 /s | 907 /s |
+| random get, 500,000 lookups | 356 ms (1.41M/s) | 210 ms (2.38M/s) |
+| ordered scan | 6.9 ms | 6.8 ms |
+| random overwrite (1 txn) | 78.6 ms | 78.8 ms |
+| durable commits (`F_FULLFSYNC` each), 200 commits | 342 /s | 366 /s |
 
-`bench_kv --entries 200000 --sync none`, ns per operation (one run of each
-read-validation mode; the cache-on run stopped after its first rows because the
-host's disk filled, so later rows are every-read only):
+`bench_checksum`: XXH3-64 over a 4 KiB page takes 101 ns (38 GiB/s), a 64 KiB run
+1.63 µs (37 GiB/s), a 16-byte input 1.3 ns; streaming a page in 64-byte chunks takes
+294 ns. The transaction-cache gain comes from avoiding repeated hashing; scans visit
+each page once and gain nothing. Durable commit rates are a property of the storage,
+not of the engine: the flush of the drive's write cache dominates.
 
-| workload | every-read | `--cache` |
-|---|---:|---:|
-| get random, one transaction | 2,353 | 1,295 |
-| get random, transaction each | 6,267 | 4,893 |
-| get missing | 1,715 | 523 |
-| scan ordered (cursor) | 44 | 47 |
-| commit 1 put (no fsync) | 13,828 | 13,824 |
-| commit 1 put (fsync, Safe) | 1,187,237 | 1,099,033 |
-| overwrite random (batched) | 3,861 | not run |
-| commit 1 put, loaded store, big free list | 25,172 | not run |
-
-`bench_checksum`: XXH3-64 over a 4 KiB page takes 425 ns (about 9.2 GiB/s), a 64 KiB
-run 6.5 µs (9.6 GiB/s), a 16-byte input 6.4 ns; streaming a page in 64-byte chunks
-takes 1,270 ns. The transaction-cache gain comes from avoiding repeated hashing;
-scans visit each page once and gain nothing. Durable commit rates are a property
-of this storage, not of the engine: the fsync dominates.
-
-The README's "Numbers" section carries figures from other machines (an x86 Xeon,
-and two ARM64 cores of a different host); those were not reproduced here and
-are not comparable with the tables above. The six-NEON-plus-two-scalar lane split
-in the checksum kernel was chosen by measurement on those cores (a comment in
-`libcore/libbase/src/xxh3.cpp`), not on this host. The SSE2 and AVX2 kernels are
-tested for equal digests but were not run here.
+The six-NEON-plus-two-scalar lane split in the checksum kernel was chosen by
+measurement on ARM64 cores (a comment in `libcore/libbase/src/xxh3.cpp`). The SSE2
+and AVX2 kernels are tested for equal digests; the figures here do not cover them.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNOSQL_BUILD_BENCHMARKS=ON
 cmake --build build
-taskset -c 2 ./build/examples/bench 500000 100 4096 every-read
-taskset -c 2 ./build/examples/bench 500000 100 4096 transaction
-taskset -c 2 ./build/benchmarks/bench_kv --entries 200000 --sync none [--cache]
+./build/examples/bench 500000 100 4096 every-read
+./build/examples/bench 500000 100 4096 transaction
+./build/benchmarks/bench_kv --entries 500000 --sync none [--cache]
 ./build/benchmarks/bench_checksum
+./build/benchmarks/bench_features
 ./build/examples/baseline 10000 100 3
 ```
 
+On Linux, pin each run to one core with `taskset -c 2`.
 `baseline` pre-generates keys and reports batched safe-write latency and
 observed OS I/O; mmap reads are not counted as positional reads. `bench`
 includes key formatting in its lookup loop. The example targets are named
@@ -803,31 +790,17 @@ includes key formatting in its lookup loop. The example targets are named
 Record compiler, filesystem, CPU,
 storage, cache state and repetitions before drawing comparative conclusions.
 
-### Read path and small commits, 2026-12-05
+### Read path and small commits
 
-Measured on a Cortex-X925 core (`taskset -c 16`), GCC 13.3, Release, `bench_kv --entries 500000`
-(100-byte values, 4 KiB pages, `--sync none`), median of 3 repetitions, ns for each operation:
+Four parts of the read and commit paths keep these figures low. None of them changes the file format.
 
-| workload | before | after | before, `--cache` | after, `--cache` |
-|---|---:|---:|---:|---:|
-| get random (1 txn) | 1,090 | 1,015 | 580 | 488 |
-| get random (txn each) | 1,214 | 1,071 | 773 | 606 |
-| get missing (1 txn) | 617 | 606 | 211 | 195 |
-| range 100 entries (txn each) | 3,769 | 3,718 | 3,051 | 2,951 |
-| get random, 4 readers + writer | 1,383 | 1,289 | 773 | 613 |
-| commit 1 put (no fsync), `--only commit --reps 7` | | | 2,085 | 1,994 |
-| commit 10 puts (no fsync), `--only commit --reps 7` | | | 5,860 | 5,110 |
-| commit 1 put, loaded store, `--only commit --reps 7` | | | 2,100 | 1,880 |
-
-Four changes give these figures. The file format did not change.
-
-1. `Db::get` descends without a cursor object (`treeGet`): 1,754 instructions for each lookup, 3,058 before.
+1. `Db::get` descends without a cursor object (`treeGet`): 1,754 instructions for each lookup.
 2. The score that turns interpolated guesses off is kept for each tree in the store, not in each cursor.
-   A lookup on keys that do not spread evenly (hex strings) no longer pays for a bad guess each time.
+   A lookup on keys that do not spread evenly (hex strings) does not pay for a bad guess each time.
    Dense integer keys keep the guess, which saves 17% there.
 3. A read transaction that reuses a reader slot keeps its copy of the meta when the published
    snapshot is the same, reads the clock once, and skips the release of resources it does not hold:
-   2,043 instructions for a transaction with one get, 3,400 before.
+   2,043 instructions for a transaction with one get.
 4. With `cacheReadChecksums()`, pages the writer sealed count as checked (see "Integrity and Read Caching").
 
 A commit of one put on a 3-level tree hashes each touched page twice: once before the copy
@@ -836,33 +809,30 @@ commit's time. This is the cost of checked copy-on-write pages without a log, an
 
 ### Optional features and the cost of checked pages
 
-Measured on 2026-10-23 in a shared x86-64 cloud container (AVX2 checksum kernel,
-Release, GCC 13), where wall-clock times moved 10-30% between identical runs; the
-instruction counts below come from callgrind and do not move. `bench_features`
-(300,000 entries, 48-byte values, one run):
+`bench_features` (300,000 entries, 48-byte values, median of 3 repetitions), same machine:
 
 | workload | plain keys | `PrefixKeys` |
 |---|---:|---:|
-| leaf pages for keys like `tenant/0001/orders/2026-10-17/000000012345` | 11,296 | 6,932 |
-| get random, one transaction | 2,688 ns | 2,230 ns |
-| scan ordered (cursor) | 37 ns | 52 ns |
-| insert random, batches of 1,000 | 4,499 ns | 4,196 ns |
+| leaf pages for keys like `tenant/0001/orders/2026-10-17/000000012345` | 11,306 | 6,972 |
+| get random, one transaction | 811 ns | 603 ns |
+| scan ordered (cursor) | 15.7 ns | 23.7 ns |
+| insert random, batches of 1,000 | 1,041 ns | 898 ns |
 
-Prefix keys hold the same tree in 39% fewer leaves, so lookups touch fewer pages;
+Prefix keys hold the same tree in 38% fewer leaves, so lookups touch fewer pages;
 a scan pays for assembling each key. A transaction four times a 16 MiB
-`dirtyLimit`, random keys: 1.74 us per put held in memory (80 MiB of dirty
-buffers), 5.60 us spilling (dirty buffers never above 16 MiB; 5.96 us when spills
-went in page order); random keys bring spilled leaves back again and again, so
-spilling is a ceiling on memory, not free. Where writes have a hot set it pays
-less: the `spill` suite's transaction of ascending inserts that keeps rewriting
-60 keys read back 172 of 1,485 spilled pages in page order and none coldest first.
+`dirtyLimit`, random keys: 465 ns per put held in memory (80 MiB of dirty
+buffers), 891 ns spilling (dirty buffers never above 16 MiB). Random keys bring
+spilled leaves back again and again, so spilling is a ceiling on memory, not free.
+Where writes have a hot set it pays less: the `spill` suite's transaction of
+ascending inserts that keeps rewriting 60 keys read back 172 of 1,485 spilled
+pages in page order and none coldest first.
 
-Checking every page a reader follows (see Integrity) against the code before it,
-in instructions per operation over 100,000 entries of 100 bytes: insert in batches
-of 1,000 7,505 to 8,170 (+9%), random get 6,949 to 7,433 (+7%), one-put commit
-63,114 to 66,844 (+6%), cursor scan 145 to 190 per entry (+31%, mostly one check per
-node as a scan enters each leaf). The first version, every node of every page on
-every read, cost 25-50% on lookups; checking only the nodes visited is what remains.
+Checking every page a reader follows (see Integrity) costs, in x86-64 instructions
+per operation over 100,000 entries of 100 bytes (callgrind): insert in batches of
+1,000 7,505 to 8,170 (+9%), random get 6,949 to 7,433 (+7%), one-put commit 63,114
+to 66,844 (+6%), cursor scan 145 to 190 per entry (+31%, mostly one check per node
+as a scan enters each leaf). Checking every node of every page on every read costs
+25-50% on lookups, so a read checks only the nodes it visits.
 
 ## Verification and Reconstruction
 
