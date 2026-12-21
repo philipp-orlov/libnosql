@@ -629,7 +629,20 @@ TEST(staleSegmentsOfALostHistoryAreNeverShipped)
     ::waitpid(child, &status, 0);
     CHECK(WIFEXITED(status));
 
-    Env e = options().open(store);
+    // The child's lock can outlive waitpid for a moment: the child's mapping of the store holds the locked file,
+    // and when another process reads the child's /proc files as it exits, the kernel unmaps it a little later.
+    auto reopen = [&] {
+        for (int attempt = 0;; ++attempt) {
+            try {
+                return options().open(store);
+            } catch (const Error& err) {
+                if (err.code() != ErrorCode::Busy || attempt == 500)
+                    throw;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+    };
+    Env e = reopen();
     for (int round = 0; round < 12; ++round) {
         put(e, 1000 + round * 5, 1005 + round * 5, "live");
         const fs::path base = dir.file(("base" + std::to_string(round) + ".db").c_str());
