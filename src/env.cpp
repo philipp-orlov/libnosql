@@ -674,6 +674,7 @@ Env Env::Options::open(const std::filesystem::path& path) const
     e->maxDbs = maxDbs_;
     e->readOnly = readOnly_;
     e->dura = durability_;
+    e->flushDriveCache.store(flushDriveCache_, std::memory_order_relaxed);
     e->pipelined = pipelineCommits_ && durability_ == Durability::Safe;
     e->occSpins = commitSpins_;
     e->syncIntervalNs = std::chrono::nanoseconds(syncInterval_).count();
@@ -879,6 +880,9 @@ Durability Env::durability() const
     std::lock_guard<std::mutex> lk(e.mtx);
     return e.dura;
 }
+
+bool Env::flushDriveCache() const { return internal::openEnv(impl_).flushDriveCache.load(std::memory_order_relaxed); }
+void Env::setFlushDriveCache(bool on) { internal::openEnv(impl_).flushDriveCache.store(on, std::memory_order_relaxed); }
 
 void Env::setDurability(Durability mode, bool backgroundSync, std::chrono::milliseconds timeout)
 {

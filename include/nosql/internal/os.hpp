@@ -22,6 +22,7 @@ using sys::Advice;
 using sys::File;
 using sys::FileHandle;
 using sys::kInvalidFile;
+using sys::Flush;
 using sys::Mapping;
 using sys::recordMappedWrite;
 using sys::Span;
@@ -48,9 +49,9 @@ Mapping mapFile(FileHandle, std::size_t size, bool writable);
 Mapping mapFileReserved(FileHandle, std::size_t size, std::size_t reserve, bool writable);
 bool extendMapping(FileHandle, Mapping&, std::size_t size, bool writable);
 void unmap(Mapping&) noexcept;
-void flushRange(FileHandle, const Mapping&, std::size_t offset, std::size_t length);
+void flushRange(FileHandle, const Mapping&, std::size_t offset, std::size_t length, Flush = Flush::Media);
 void flushData(FileHandle, const Mapping&, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& pageRuns,
-               std::size_t pageSize);
+               std::size_t pageSize, Flush = Flush::Media);
 void advise(const Mapping&, std::size_t offset, std::size_t length, Advice) noexcept;
 
 void* allocPage(std::size_t size);

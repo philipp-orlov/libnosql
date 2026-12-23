@@ -170,6 +170,7 @@ default, so `nosql::Env store("app.db")` works too.
 | `allowNetworkFilesystem(b)` | off | NFS, SMB, FUSE and similar are refused with `ErrorCode::Unsupported` (Linux): `flock` is not dependable there and remote truncation arrives as SIGBUS. |
 | `sync(Durability)` | `Durability::Safe` | see below. |
 | `sealedCommits(b)` | on | under `Safe`, one device flush per commit instead of two: the meta page lists the pages the commit wrote, and a store being opened takes it only if they are all there. About half the commit latency; raises the store to format 9. Off: two flushes, as before. See `docs/design.md`, "Sealed commits". |
+| `flushDriveCache(b)` | on | macOS: a commit's flush empties the drive's own cache (`F_FULLFSYNC`, about 4 ms). Off: a write barrier (`F_BARRIERFSYNC`, under 1 ms), and a power loss can lose the newest commits; the store still opens on a whole commit. `Env::setFlushDriveCache` changes it on an open store. `Env::sync()` empties the cache either way. No effect on other systems. |
 | `syncInterval(d)` | 1 second | under `Durability::Lazy`, the first commit this long after the last sync runs the next one; zero syncs every commit. |
 | `cacheReadChecksums(b)` | off | let readers trust a page check this process already made; see the integrity tradeoff below. |
 | `writerUsesReadCache(b)` | on | with `cacheReadChecksums()`, a write transaction's reads trust those checks too; what it copies forward is still verified. Off: a write transaction verifies every page it reads. |

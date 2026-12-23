@@ -145,6 +145,12 @@ struct EnvImpl
     bool readOnly = false;
     bool preallocate = true;  ///< reserve disk blocks when the file grows
     Durability dura = Durability::Safe;
+    std::atomic<bool> flushDriveCache{true};  ///< Options::flushDriveCache()
+    /// How far a commit's flushes go. (A sync always goes to the media.)
+    os::Flush commitFlush() const noexcept
+    {
+        return flushDriveCache.load(std::memory_order_relaxed) ? os::Flush::Media : os::Flush::Order;
+    }
     std::atomic<bool> failed{false};
     /// How the guessed searches of each tree went, by sub-database index (b_tree.cpp, guessWanted): a score that
     /// rises with each guess that landed far off, and whether the tree searches by halves for now. Hints only.

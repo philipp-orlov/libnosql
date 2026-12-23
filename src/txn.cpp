@@ -1093,7 +1093,7 @@ void flushOwnMeta(EnvImpl& e, TxnId id)
         view = e.region->m;
     }
     try {
-        os::flushRange(e.fd, view, std::size_t(e.unflushedSlot) * e.pageSize, e.pageSize);
+        os::flushRange(e.fd, view, std::size_t(e.unflushedSlot) * e.pageSize, e.pageSize, e.commitFlush());
     } catch (...) {
         // The kernel may drop the page after a failed flush; see Failure.
         e.failed.store(true);
@@ -1178,7 +1178,7 @@ TxnId writeMeta(TxnImpl* t)
         if (e->unflushedTxn)
             e->syncRuns.insert(e->syncRuns.begin(), {e->unflushedSlot, e->unflushedSlot});
         const std::int64_t began = steadyNs();
-        os::flushData(e->fd, t->region->m, e->syncRuns, e->pageSize);
+        os::flushData(e->fd, t->region->m, e->syncRuns, e->pageSize, e->commitFlush());
         e->dataFlushNs.store(steadyNs() - began, std::memory_order_relaxed);
         if (e->unflushedTxn)
             landPipelined(*e, true);
@@ -1213,7 +1213,7 @@ TxnId writeMeta(TxnImpl* t)
             e->syncRuns.insert(e->syncRuns.begin(), {slot, slot});
             storeMeta(*e, t->region->m, m, &t->manifest);
             try {
-                os::flushData(e->fd, t->region->m, e->syncRuns, e->pageSize);
+                os::flushData(e->fd, t->region->m, e->syncRuns, e->pageSize, e->commitFlush());
             } catch (...) {
                 std::memcpy(page, e->metaUndo.data(), e->pageSize);
                 os::recordMappedWrite(e->fd, std::uint64_t(slot) * e->pageSize, page, e->pageSize);
@@ -1228,7 +1228,7 @@ TxnId writeMeta(TxnImpl* t)
         // write-back cache in the stack, so the meta write below cannot race
         // it even if the OS, controller or drive reorder writes freely on
         // either side. See docs/design.md, "Durability and the memory map".
-        os::flushData(e->fd, t->region->m, t->flushRuns, e->pageSize);
+        os::flushData(e->fd, t->region->m, t->flushRuns, e->pageSize, e->commitFlush());
         // The same barrier carried the previous NoMetaSync meta to the device.
         if (e->unflushedTxn) {
             markDurable(*e, e->unflushedTxn, e->unflushedSlot);
@@ -1236,7 +1236,7 @@ TxnId writeMeta(TxnImpl* t)
         }
         const unsigned slot = storeMeta(*e, t->region->m, m);
         if (e->dura == Durability::Safe) {
-            os::flushRange(e->fd, t->region->m, std::size_t(slot) * e->pageSize, e->pageSize);
+            os::flushRange(e->fd, t->region->m, std::size_t(slot) * e->pageSize, e->pageSize, e->commitFlush());
             markDurable(*e, m.txnid, slot);
         } else {
             e->unflushedTxn = m.txnid;

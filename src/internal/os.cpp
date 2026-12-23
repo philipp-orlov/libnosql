@@ -82,10 +82,14 @@ bool extendMapping(FileHandle h, Mapping& m, std::size_t size, bool w)
     return guarded([&] { return sys::extendMapping(h, m, size, w); });
 }
 void unmap(Mapping& m) noexcept { sys::unmap(m); }
-void flushRange(FileHandle h, const Mapping& m, std::size_t o, std::size_t n) { guarded([&] { sys::flushRange(h, m, o, n); }); }
-void flushData(FileHandle h, const Mapping& m, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& runs, std::size_t page)
+void flushRange(FileHandle h, const Mapping& m, std::size_t o, std::size_t n, Flush flush)
 {
-    guarded([&] { sys::flushData(h, m, runs, page); });
+    guarded([&] { sys::flushRange(h, m, o, n, flush); });
+}
+void flushData(FileHandle h, const Mapping& m, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& runs, std::size_t page,
+               Flush flush)
+{
+    guarded([&] { sys::flushData(h, m, runs, page, flush); });
 }
 void advise(const Mapping& m, std::size_t o, std::size_t n, Advice a) noexcept { sys::advise(m, o, n, a); }
 

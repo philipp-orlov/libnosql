@@ -591,6 +591,17 @@ public:
             sealedCommits_ = on;
             return *this;
         }
+        /// Whether a commit's flush empties the drive's own cache. On macOS that is a
+        /// system call of its own (F_FULLFSYNC, about 4 ms). Off, a commit ends with a
+        /// write barrier (F_BARRIERFSYNC, under 1 ms): a crash of the process or of the
+        /// system loses nothing, a power loss can lose the newest commits, and the store
+        /// still opens on a whole commit. Env::sync() goes to the media either way. Other
+        /// systems have one kind of flush, and this changes nothing there. On by default.
+        Options& flushDriveCache(bool on = true)
+        {
+            flushDriveCache_ = on;
+            return *this;
+        }
         /// Under Durability::Lazy, the first commit at least this long after
         /// the last sync runs the next one. Only commits (and Env::sync())
         /// sync unless backgroundSync() is on, so a store that stops
@@ -730,6 +741,7 @@ public:
         Durability durability_ = Durability::Safe;
         bool pipelineCommits_ = NOSQL_PIPELINE_COMMITS_DEFAULT;
         bool sealedCommits_ = NOSQL_SEALED_COMMITS_DEFAULT;
+        bool flushDriveCache_ = true;
         unsigned commitSpins_ = 256;
         std::chrono::milliseconds syncInterval_{1000};
         std::chrono::milliseconds lagAge_{0}, lagInterval_{0};
@@ -835,6 +847,10 @@ public:
     /// is not free within `timeout`. Do not call it from a thread that holds a write transaction.
     void setDurability(Durability mode, bool backgroundSync = false,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
+
+    /// Options::flushDriveCache() of the open store, for every handle on it: read, and set for the commits that follow.
+    bool flushDriveCache() const;
+    void setFlushDriveCache(bool on);
 
     /// Forget every cached page check (see Options::cacheReadChecksums), so
     /// the next access to each page verifies it again. A no-op without the

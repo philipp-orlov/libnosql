@@ -318,7 +318,11 @@ a system call per run. Either way the data barrier is a barrier, not a hint: on
 Linux it is one `fdatasync`; on Windows it is `FlushViewOfFile` over each written
 run followed by one `FlushFileBuffers`. The meta page is flushed separately
 (`msync(MS_SYNC)` on its range, falling back to a file sync where the filesystem
-rejects that; `FlushViewOfFile` plus `FlushFileBuffers` on Windows).
+rejects that; `FlushViewOfFile` plus `FlushFileBuffers` on Windows). On macOS each of these ends with `F_FULLFSYNC`,
+because `fsync` and `msync` leave the data in the drive's own cache, where a later write can reach the media first.
+With `Options::flushDriveCache(false)` a commit ends with `F_BARRIERFSYNC` in its place. The drive then keeps the
+order: everything before the barrier reaches the media before anything after it. A page is reused only by a commit
+after the one that freed it, so a power loss still leaves a whole commit, but perhaps not the newest one.
 `Durability::Safe` requests both barriers on every commit. `NoMetaSync` requests
 the data barrier on every commit and writes the meta without its barrier; the
 next commit's data barrier carries it to the device. These are different
