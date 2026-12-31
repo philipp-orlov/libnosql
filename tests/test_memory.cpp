@@ -594,6 +594,17 @@ TEST(pageTableReserveAllocatesOnlyItsFinalBuffers)
     CHECK(table.find(7) == &page);
 }
 
+TEST(structFootprintBudgetsHold)
+{
+    std::printf("    sizes: TxnImpl=%zu DbSlot=%zu PageTable=%zu Db::Range=%zu\n",
+                sizeof(internal::TxnImpl), sizeof(internal::DbSlot), sizeof(internal::PageTable),
+                sizeof(Db::Range));
+    CHECK(sizeof(internal::TxnImpl) <= 1300);
+    CHECK(sizeof(internal::DbSlot) <= 96);
+    CHECK(sizeof(internal::PageTable) <= 64);
+    CHECK(sizeof(Db::Range) <= 48);
+}
+
 int main()
 {
     return tst::runAll("memory");

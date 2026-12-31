@@ -1,5 +1,9 @@
 add_library(nosql_testmain STATIC test_main.cpp)
 target_link_libraries(nosql_testmain PUBLIC nosql)
+target_compile_definitions(nosql_testmain PUBLIC
+    $<$<BOOL:${NOSQL_WITH_BLOB}>:NOSQL_HAS_BLOB=1>
+    $<$<BOOL:${NOSQL_WITH_MQ}>:NOSQL_HAS_MQ=1>
+    $<$<BOOL:${NOSQL_WITH_REPLICATION}>:NOSQL_HAS_REPLICATION=1>)
 
 # name:file pairs; the ctest name stays a single lowercased word (e.g. "mqsteady")
 # even where the snake_case source file needs an underscore ("test_mq_steady.cpp").

@@ -11,6 +11,7 @@
 #include <malloc.h>
 #endif
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -22,6 +23,12 @@
 
 #include "nosql/nosql.hpp"
 #include "nosql/optimistic.hpp"
+#ifdef NOSQL_HAS_BLOB
+#include "nosql/blob_storage.hpp"
+#endif
+#ifdef NOSQL_HAS_MQ
+#include "nosql/message_queue.hpp"
+#endif
 #include "tests/test_util.hpp"
 
 namespace {
@@ -336,6 +343,160 @@ TEST(heldSliceSurvivesGrowthWhileAReaderComesAndGoes)
     w.commit();
     env.read([](Txn& t) { checkIntegrity(t); });
 }
+
+TEST(warmRangeQueriesWithLongKeysDoNotAllocate)
+{
+    tst::Scratch scratch("alloc-range");
+    Env env = Env::configure().pageSize(4096).sync(Durability::None).open(scratch.file());
+    auto makeKey = [](unsigned i) {
+        std::string k(64, 'p');
+        std::snprintf(k.data() + 56, 9, "%08u", i);
+        return k;
+    };
+    const std::string val(32, 'v');
+    env.write([&](Txn& t) {
+        Db d = t.db(kBlobs, DbFlags::Create);
+        for (unsigned i = 0; i < 1000; ++i)
+            d.put(makeKey(i), val);
+    });
+    const std::string lo = makeKey(100);
+    const std::string hi = makeKey(200);
+    const std::string pfx(56, 'p');
+    const auto runOnce = [&] {
+        Txn r = env.readTxn();
+        Db d = r.db(kBlobs);
+        std::size_t n = 0;
+        for (auto [k, v] : d.between(lo, hi)) {
+            (void)k;
+            (void)v;
+            ++n;
+        }
+        CHECK_EQ(n, 100u);
+        n = 0;
+        for (auto [k, v] : d.prefix(pfx)) {
+            (void)k;
+            (void)v;
+            ++n;
+        }
+        CHECK_EQ(n, 1000u);
+        r.abort();
+    };
+    for (int i = 0; i < 10; ++i)
+        runOnce();
+    const std::size_t before = heapCalls.load();
+    for (int i = 0; i < 1000; ++i)
+        runOnce();
+    const std::size_t calls = heapCalls.load() - before;
+    std::printf("    1000 warm long-key range+prefix queries: %zu allocations\n", calls);
+    CHECK_EQ(calls, 0u);
+}
+
+TEST(warmLargeOptimisticTransactionsDoNotAllocate)
+{
+    tst::Scratch scratch("alloc-occ-large");
+    Env env = Env::configure().pageSize(4096).sync(Durability::None).open(scratch.file());
+    env.write([](Txn& t) { t.db(kBlobs, DbFlags::Create); });
+    const std::vector<std::byte> value(64, std::byte{0x2a});
+    std::uint64_t seq = 0;
+    const auto runOne = [&] {
+        OptimisticTxn t(env);
+        for (unsigned i = 0; i < 100; ++i) {
+            const Key k(i, seq % 4);
+            t.put(kBlobs, k, Slice(value.data(), value.size()));
+        }
+        for (unsigned i = 0; i < 50; ++i) {
+            const Key k(i, seq % 4);
+            CHECK(t.view(kBlobs, k).has_value());
+        }
+        t.commit();
+        ++seq;
+    };
+    for (int i = 0; i < 50; ++i)
+        runOne();
+    const std::size_t before = heapCalls.load();
+    for (int i = 0; i < 200; ++i)
+        runOne();
+    const std::size_t calls = heapCalls.load() - before;
+    std::printf("    200 warm 100-write optimistic txns: %zu allocations\n", calls);
+    CHECK_EQ(calls, 0u);
+    env.read([](Txn& t) { checkIntegrity(t); });
+}
+
+#ifdef NOSQL_HAS_MQ
+TEST(warmMessageQueueSendReceiveAckDoesNotAllocate)
+{
+    for (const bool grouped : {false, true}) {
+        tst::Scratch scratch(grouped ? "alloc-mq-grp" : "alloc-mq-dir");
+        Env env = Env::configure().pageSize(4096).sync(Durability::None).open(scratch.file());
+        MessageQueue::Options opts;
+        if (grouped)
+            opts.groupCommit(32, std::chrono::microseconds(200));
+        MessageQueue q = MessageQueue::open(env, "jobs", opts);
+        const std::string payload(128, 'm');
+        const auto cycle = [&] {
+            q.send(payload, "corr-1");
+            Receipt r = q.tryReceive();
+            CHECK(r.valid());
+            q.ack(std::move(r));
+        };
+        for (int i = 0; i < 200; ++i)
+            cycle();
+        const Heap warm = heapNow();
+        std::size_t sendAllocs = 0;
+        for (int i = 0; i < 200; ++i) {
+            const std::size_t b = heapCalls.load();
+            q.send(payload, "corr-1");
+            sendAllocs += heapCalls.load() - b;
+            Receipt r = q.tryReceive();
+            CHECK(r.valid());
+            q.ack(std::move(r));
+        }
+        const Heap late = heapNow();
+        std::printf("    mq grouped=%d: %zu send allocs; heap %zu -> %zu\n", int(grouped),
+                    sendAllocs, warm.used + warm.free, late.used + late.free);
+        CHECK_EQ(sendAllocs, 0u);
+        CHECK(late.used + late.free <= warm.used + warm.free);
+    }
+}
+#endif
+
+#ifdef NOSQL_HAS_BLOB
+TEST(warmBlobStoragePutAndFindManyReuseBuffers)
+{
+    tst::Scratch scratch("alloc-blob");
+    Env env = Env::configure().pageSize(4096).sync(Durability::None).open(scratch.file());
+    BlobStorage blobs = BlobStorage::open(env, "blobs");
+    const std::string data(4096, 'b');
+    std::array<std::string, 16> keyStrs;
+    std::array<Slice, 16> keys;
+    for (std::size_t i = 0; i < 16; ++i) {
+        keyStrs[i] = "item-" + std::to_string(i);
+        keys[i] = Slice(keyStrs[i]);
+    }
+    std::array<Blob, 16> out;
+    const auto step = [&](std::size_t i) {
+        const Slice k = keys[i & 15];
+        blobs.put(k, keyStrs[i & 15], data);
+        Txn r = env.readTxn();
+        const std::size_t found = blobs.findMany(r, keys.data(), keys.size(), out.data());
+        CHECK(found > 0);
+        for (Blob& b : out)
+            b = Blob();
+        r.abort();
+    };
+    for (std::size_t i = 0; i < 32; ++i)
+        step(i);
+    const Heap warm = heapNow();
+    const std::size_t before = heapCalls.load();
+    for (std::size_t i = 0; i < 100; ++i)
+        step(i);
+    const std::size_t calls = heapCalls.load() - before;
+    const Heap late = heapNow();
+    std::printf("    blob 100 put+findMany: %zu allocs; heap %zu -> %zu\n", calls,
+                warm.used + warm.free, late.used + late.free);
+    CHECK(late.used + late.free <= warm.used + warm.free);
+}
+#endif
 
 int main()
 {
