@@ -327,7 +327,8 @@ inline std::uint64_t readBig(const std::byte* in) noexcept
 inline constexpr std::uint64_t kInlineChunk = ~std::uint64_t(0);
 
 /// Chunk numbers with the top bit set hold pages a commit absorbed and did
-/// not spend, filed back under an older id (Durability::Lazy and None):
+/// not spend, filed back under an older id (Durability::Lazy and None, and
+/// Env::Options::bestFit):
 /// the writing commit's id above, the chunk's index below, so two commits
 /// never write the same key. Ids from kRemainderTxnLimit on do not fit and
 /// file such pages under their own id instead.

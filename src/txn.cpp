@@ -339,8 +339,9 @@ bool absorbInline(TxnImpl* t)
 }
 
 /// Absorb the next GC entry into the reclaim list. Only entries retired by a
-/// transaction no live snapshot can still see are eligible.
-bool reclaimMore(TxnImpl* t)
+/// transaction no live snapshot can still see are eligible. Without `merge`
+/// the caller puts the list in order.
+bool reclaimMore(TxnImpl* t, bool merge = true)
 {
     if (t->noAbsorb)
         return false;
@@ -408,14 +409,57 @@ bool reclaimMore(TxnImpl* t)
     forEachFreePage(v, n, n, [&](PageNo p) { t->reclaim[index++] = freePageNumber(t, p); });
     // Keep the unspent part fully ordered, not just the new tail: allocating a
     // multi-page overflow run scans it for a contiguous stretch.
-    std::sort(t->reclaim.begin() + std::ptrdiff_t(joined), t->reclaim.end());
-    mergeReclaimed(t, joined);
+    if (merge) {
+        std::sort(t->reclaim.begin() + std::ptrdiff_t(joined), t->reclaim.end());
+        mergeReclaimed(t, joined);
+    }
     t->consumed.emplace_back(key, chunk);
     t->freeTreeDelta -= std::int64_t(n);
     // Resume after this chunk; past the last chunk number, at the next id.
     t->reclaimNext = chunk == kInlineChunk ? key + 1 : key;
     t->reclaimNextChunk = chunk == kInlineChunk ? 0 : chunk + 1;
     return n > 0;
+}
+
+/// Absorbs every entry left, with one merge for all of them: reading the whole
+/// free list then takes time in proportion to it.
+void reclaimAll(TxnImpl* t)
+{
+    if (!reclaimMore(t))
+        return;
+    const std::size_t joined = t->reclaim.size();
+    while (reclaimMore(t, false)) {
+    }
+    std::sort(t->reclaim.begin() + std::ptrdiff_t(joined), t->reclaim.end());
+    mergeReclaimed(t, joined);
+}
+
+/// Where the shortest run of at least `count` pages starts in the sorted list
+/// rc[pos..]; rc.size() when there is none.
+std::size_t shortestRun(const std::vector<PageNo>& rc, std::size_t pos, unsigned count)
+{
+    std::size_t best = rc.size(), length = ~std::size_t(0);
+    // `i` is always the start of a run, so a break before i + count rules it
+    // out, and the run that holds that page is the next one to look at.
+    for (std::size_t i = pos; i + count <= rc.size();) {
+        std::size_t j = i + count - 1;
+        if (rc[j] - rc[i] != count - 1) {
+            while (rc[j - 1] + 1 == rc[j])
+                --j;
+            i = j;
+            continue;
+        }
+        while (j + 1 < rc.size() && rc[j + 1] == rc[j] + 1)
+            ++j;
+        if (j + 1 - i < length) {
+            best = i;
+            length = j + 1 - i;
+            if (length == count)
+                break;
+        }
+        i = j + 1;
+    }
+    return best;
 }
 
 /// Moves the transaction and its ancestors onto the mapping a growth just
@@ -444,12 +488,24 @@ PageNo TxnImpl::allocPages(unsigned count)
     }
 
     TxnImpl* r = root();
+    if (count > 1 && env->bestFit && !r->noSpend) {
+        reclaimAll(r);
+        auto& rc = r->reclaim;
+        const std::size_t i = shortestRun(rc, r->reclaimPos, count);
+        if (i < rc.size()) {
+            const PageNo p = rc[i];
+            rc.erase(rc.begin() + std::ptrdiff_t(i), rc.begin() + std::ptrdiff_t(i + count));
+            if (env->deferredMeta())
+                env->noteBorn(p, count);
+            return p;
+        }
+    }
     // Scanning for a contiguous run is linear in the reclaim list, so cap how
     // much a single multi-page request may absorb-and-rescan. Falling
     // through to the end of the file is always correct, and those pages come
     // back through the free list like any others.
     constexpr int kRunScanBudget = 4;
-    for (int attempt = 0;; ++attempt) {
+    for (int attempt = 0; count == 1 || !env->bestFit; ++attempt) {
         auto& rc = r->reclaim;
         std::size_t& pos = r->reclaimPos;
         if (!r->noSpend && pos < rc.size()) {
@@ -594,8 +650,11 @@ void updateFreelist(TxnImpl* t)
     // back under `oldest`, which no absorbed entry is newer than, instead of
     // under our own id: there it would wait for the next sync although no
     // snapshot that matters names it. The chunk numbers carry our id, so no
-    // other commit writes the same keys (see remainderChunk).
-    const bool keepReusable = t->env->deferredMeta() && t->txnid < kRemainderTxnLimit;
+    // other commit writes the same keys (see remainderChunk). With bestFit,
+    // which absorbs the whole list, under any durability: our own id would
+    // hide every free page from the next writer while one reader is active.
+    const bool deferred = t->env->deferredMeta();
+    const bool keepReusable = (deferred || t->env->bestFit) && t->txnid < kRemainderTxnLimit;
 
     // A small commit under Lazy or None whose retired pages no durable
     // snapshot names, and which took nothing from the tree, leaves the tree
@@ -603,7 +662,7 @@ void updateFreelist(TxnImpl* t)
     // the next writer may take as it would an exempt chunk. Such commits in a
     // row then write no free-tree page at all.
     bool offTree = false;
-    if (keepReusable && t->consumed.empty()) {
+    if (deferred && keepReusable && t->consumed.empty()) {
         absorbInline(t);
         if (t->inlineAbsorbed || !t->meta.inlineCount) {
             const std::vector<PageNo>& carried = t->env->carryOver;
@@ -734,7 +793,7 @@ void updateFreelist(TxnImpl* t)
         exempt.clear();
         if (useOldKeys) {
             for (const PageNo p : freed)
-                (t->env->isBorn(p) ? exempt : pinned).push_back(p);
+                (deferred && t->env->isBorn(p) ? exempt : pinned).push_back(p);
         } else {
             assignGrowing(pinned, freed.begin(), freed.end());
         }

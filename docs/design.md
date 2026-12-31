@@ -500,7 +500,9 @@ absorbed chunks are deleted and the retired pages plus the unspent remainder are
 written under the new id, so the cost of a commit is bounded by what it retired
 and one chunk, not by the size of the list. Under `Lazy` and `None` the unspent
 remainder goes back under the reclamation frontier instead of the new id, so it
-does not wait for the next sync. The free tree's own COW updates also
+does not wait for the next sync. With `bestFit()` it does so under `Safe` too: a
+commit with a large value then absorbs the whole list, and under the new id one
+active reader would hide all of it from the next writer. The free tree's own COW updates also
 retire pages, so the update is repeated until a pass changes nothing, with the
 sorted remainder merged in linear time. The loop is capped at eight rounds; on
 the last one the reclaim list is frozen so the write describes a fixed set. Pages

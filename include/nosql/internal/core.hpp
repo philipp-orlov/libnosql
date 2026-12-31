@@ -161,6 +161,8 @@ struct EnvImpl
     /// Write a transaction's pages out early rather than fail at dirtyLimit
     /// (TxnImpl::spill).
     bool spill = true;
+    /// Search the whole free list for a run (Env::Options::bestFit).
+    bool bestFit = false;
     /// A page is smaller than a system page, so a spilled buffer's memory
     /// cannot go back to the OS on its own: the spill hands the buffer back to
     /// `buffers`, which gives back whole system pages once all their buffers are free.

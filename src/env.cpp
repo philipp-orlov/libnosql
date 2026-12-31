@@ -722,6 +722,7 @@ Env Env::Options::open(const std::filesystem::path& path) const
     if (e->sealed)
         e->metaUndo.resize(ps);
     e->spill = spillDirtyPages_;
+    e->bestFit = bestFit_;
     // A spilled buffer gives its memory back only as whole system pages: a
     // smaller one goes back to the buffer pool instead (TxnImpl::spill).
     e->spillReleases = ps < os::systemPageSize();

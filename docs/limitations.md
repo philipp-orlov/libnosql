@@ -132,7 +132,10 @@ in the "Terminology" section of `docs/design.md`.
 * **Overflow runs longer than one page are only reclaimed as whole runs, and a
   multi-page allocation only reuses a contiguous run from the free list.** A
   store dominated by large values of constantly changing size will fragment
-  its free list and grow; `compact()` is the answer.
+  its free list and grow, since the search for a run stops after a part of the
+  list. `Env::Options::bestFit()` searches the whole list and takes the shortest
+  run that is long enough, at a cost in proportion to the list for each such
+  value; `compact()` gives the space back at any time.
 * **Main and named tree clear release whole trees.** The separate catalog is
   unaffected. Traversing the released tree still costs work proportional to its
   pages; it is not an O(1) deferred tree-drop scheme.

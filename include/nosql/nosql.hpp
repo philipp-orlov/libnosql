@@ -700,6 +700,17 @@ public:
             spillDirtyPages_ = on;
             return *this;
         }
+        /// Off by default: a value that needs several contiguous pages looks
+        /// through a part of the free list, then takes new pages at the end of
+        /// the file. On: it looks through all of the list and takes the shortest
+        /// run that is long enough, so a store that rewrites large values of
+        /// changing size keeps its size. Such an allocation, and its commit,
+        /// then take time in proportion to the free list.
+        Options& bestFit(bool on = true)
+        {
+            bestFit_ = on;
+            return *this;
+        }
         /// Capture every commit's changed pages into `dir` so a replica can be
         /// advanced from them. Off by default; roughly doubles the bytes a
         /// commit writes. See nosql/replication.hpp and docs/replication.md.
@@ -753,6 +764,7 @@ public:
         std::size_t bufferCache_ = 32u << 20;
         std::uint64_t dirtyLimit_ = 256ull << 20;
         bool spillDirtyPages_ = true;
+        bool bestFit_ = false;
         std::filesystem::path ship_;
         std::uint64_t shipSegment_ = 64ull << 20;
         unsigned shipRetain_ = 16;

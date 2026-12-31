@@ -178,6 +178,7 @@ default, so `nosql::Env store("app.db")` works too.
 | `bufferCache(n)` | 32 MiB | page buffers kept recycled between transactions. |
 | `dirtyLimit(n)` | 256 MiB | active dirty page buffers; a transaction past it spills pages to the file early; zero disables. |
 | `spillDirtyPages(on)` | on | off: a write past `dirtyLimit` fails with `ErrorCode::OutOfMemory` instead. |
+| `bestFit(on)` | off | on: a value of several pages takes the shortest free run that is long enough, from the whole free list; for stores that rewrite large values. |
 | `shipTo(dir)`, `shipRetain(n)`, `shipSegmentSize(n)` | off, 16, 64 MiB | change shipping; see Replication. |
 
 Store files are also opened close-on-exec, never through a symbolic link, and are

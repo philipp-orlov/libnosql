@@ -3,6 +3,7 @@
 
 // The free list is what keeps a copy-on-write store from growing for ever.
 #include <atomic>
+#include <deque>
 #include <fcntl.h>
 #include <random>
 #include <thread>
@@ -289,6 +290,59 @@ TEST(steadyStateRewritesDoNotGrowTheFile)
     // Without reclamation this would be tens of thousands of pages larger.
     CHECK(after < warm * 2);
     e.read([&](Txn& t) { checkIntegrity(t); });
+}
+
+/// Large values of changing size, a few of them rewritten by each commit: with
+/// bestFit() the file stays near the size of the data.
+TEST(bestFitKeepsAStoreOfLargeValuesNearItsSize)
+{
+    auto run = [](bool bestFit, Durability durability) {
+        tst::Scratch s("reclaim-fit");
+        Env e = Env::configure().pageSize(4096).maxSize(4ull << 30).sync(durability).flushDriveCache(false).bestFit(bestFit).open(s.file());
+        std::mt19937_64 rng(11);
+        std::vector<std::size_t> sizes(200);
+        std::vector<int> seeds(200);
+        const auto put = [&](Db& d, int k) {
+            sizes[std::size_t(k)] = 1000 + rng() % 200000;
+            seeds[std::size_t(k)] = int(rng() % 1000000);
+            d.put(tst::keyOf(k), tst::blob(sizes[std::size_t(k)], seeds[std::size_t(k)]));
+        };
+        e.write([&](Txn& t) {
+            auto d = t.mainDb();
+            for (int k = 0; k < 200; ++k)
+                put(d, k);
+        });
+        // Each reader stays for five commits, so a commit always has readers of older snapshots.
+        std::deque<Txn> readers;
+        for (int round = 0; round < 1500; ++round) {
+            readers.push_back(e.readTxn());
+            if (readers.size() > 5)
+                readers.pop_front();
+            e.write([&](Txn& t) {
+                auto d = t.mainDb();
+                for (int i = 0; i < 4; ++i)
+                    put(d, int(rng() % 200));
+            });
+        }
+        readers.clear();
+        std::uint64_t live = 0;
+        e.read([&](Txn& t) {
+            checkIntegrity(t);
+            auto d = t.mainDb();
+            for (int k = 0; k < 200; ++k) {
+                const auto v = d.get(tst::keyOf(k));
+                CHECK(v && *v == Slice(tst::blob(sizes[std::size_t(k)], seeds[std::size_t(k)])));
+                live += sizes[std::size_t(k)] / 4096 + 1;
+            }
+        });
+        const auto st = e.stats();
+        std::printf("bestFit %d: live %llu, file %llu pages\n", int(bestFit), (unsigned long long)live,
+                    (unsigned long long)st.usedPages);
+        return double(st.usedPages) / double(live);
+    };
+    CHECK(run(true, Durability::None) < 1.7);
+    CHECK(run(true, Durability::Safe) < 1.7);
+    CHECK(run(false, Durability::None) > 2);
 }
 
 TEST(deleteEverythingThenRefillReusesPages)
