@@ -565,16 +565,23 @@ bool sealedMetaLanded(const Meta& m, unsigned slot, std::uint64_t fileBytes, Rea
     const std::size_t count = h.count;
     if (scratch.size() < ps)
         scratch.resize(ps);
-    // The entries fit one page; keep them apart from the pages read below.
-    std::vector<ManifestEntry> entries(count);
+    // The entries fit one page; keep them on the stack for common commits.
+    ManifestEntry stackEntries[64];
+    std::vector<ManifestEntry> heapEntries;
+    ManifestEntry* entries = stackEntries;
+    if (count > 64) {
+        heapEntries.resize(count);
+        entries = heapEntries.data();
+    }
     if (count)
-        readAt(at + sizeof h, entries.data(), count * sizeof(ManifestEntry));
+        readAt(at + sizeof h, entries, count * sizeof(ManifestEntry));
     const std::uint64_t stored = h.checksum;
     ManifestHeader check = h;
-    sealManifest(check, m, entries.data(), count);
+    sealManifest(check, m, entries, count);
     if (check.checksum != stored)
         return false;
-    for (const ManifestEntry& e : entries) {
+    for (std::size_t idx = 0; idx < count; ++idx) {
+        const ManifestEntry& e = entries[idx];
         const std::uint64_t first = std::uint64_t(e.run) & kMaxPgno;
         const std::uint64_t pages = std::uint64_t(e.run) >> 48;
         if (first < 2 || pages == 0 || first + pages - 1 > m.lastPgno)
@@ -584,6 +591,55 @@ bool sealedMetaLanded(const Meta& m, unsigned slot, std::uint64_t fileBytes, Rea
             scratch.resize(bytes);
         readAt(first * ps, scratch.data(), bytes);
         const auto* data = reinterpret_cast<const std::byte*>(scratch.data());
+        const Page* page = reinterpret_cast<const Page*>(data);
+        if (page->pgno != first || (isOverflow(page) ? ovPages(page) : 1u) != pages)
+            return false;
+        if (readLittle<std::uint64_t>(data + bytes - kPageChecksumBytes) != e.checksum ||
+            checksum64(data, bytes - kPageChecksumBytes) != e.checksum)
+            return false;
+    }
+    return true;
+}
+
+/// Zero-copy sealedMetaLanded for an already memory-mapped store: verifies
+/// the manifest entries and every listed page/run directly in place without
+/// allocating or copying.
+inline bool sealedMetaLandedMapped(const Meta& m, unsigned slot, const std::byte* base,
+                                   std::uint64_t mappedBytes) noexcept
+{
+    const std::size_t ps = m.pageSize;
+    const std::size_t capacity = manifestCapacity(ps);
+    if (capacity == 0 || (std::uint64_t(m.lastPgno) + 1) * ps > mappedBytes)
+        return false;
+    const std::uint64_t at = std::uint64_t(slot) * ps + kManifestOffset;
+    if (at + sizeof(ManifestHeader) > mappedBytes)
+        return false;
+    ManifestHeader h{};
+    std::memcpy(&h, base + at, sizeof h);
+    if (h.txnid != m.txnid || h.metaChecksum != m.checksum || h.count > capacity || h.reserved != 0)
+        return false;
+    const std::size_t count = h.count;
+    const std::size_t entriesBytes = count * sizeof(ManifestEntry);
+    if (at + sizeof(ManifestHeader) + entriesBytes > mappedBytes)
+        return false;
+    const std::byte* entriesPtr = base + at + sizeof(ManifestHeader);
+    ManifestHeader check = h;
+    check.checksum = 0;
+    Checksum64 sum;
+    sum.update(&check, sizeof check);
+    if (entriesBytes)
+        sum.update(entriesPtr, entriesBytes);
+    if (sum.digest() != h.checksum)
+        return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        ManifestEntry e{};
+        std::memcpy(&e, entriesPtr + i * sizeof(ManifestEntry), sizeof e);
+        const std::uint64_t first = std::uint64_t(e.run) & kMaxPgno;
+        const std::uint64_t pages = std::uint64_t(e.run) >> 48;
+        if (first < 2 || pages == 0 || first + pages - 1 > m.lastPgno)
+            return false;
+        const std::size_t bytes = std::size_t(pages * ps);
+        const std::byte* data = base + first * ps;
         const Page* page = reinterpret_cast<const Page*>(data);
         if (page->pgno != first || (isOverflow(page) ? ovPages(page) : 1u) != pages)
             return false;

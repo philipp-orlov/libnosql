@@ -85,8 +85,9 @@ EnvImpl::~EnvImpl()
             syncEnv(*this, false);
         } catch (...) {}
     }
-    // Pooled transactions hand their buffers back to `buffers`, so they must go
+    // Pooled transactions and writer states hand their buffers back to `buffers`, so they must go
     // first. Any still referenced by a stray handle simply outlives the pool.
+    writerPool.clear();
     txnPool.clear();
     readerSlots.reset();
     buffers.purge();
@@ -278,6 +279,28 @@ EnvImpl::ReaderSlot* EnvImpl::claimReaderSlot(int& index) noexcept
            !readerSlotsUsed.compare_exchange_weak(used, i + 1, std::memory_order_seq_cst)) {}
     index = int(i);
     return &readerSlots[i];
+}
+
+std::unique_ptr<WriterState> EnvImpl::acquireWriterState()
+{
+    if (!writerPool.empty()) {
+        std::unique_ptr<WriterState> ws = std::move(writerPool.back());
+        writerPool.pop_back();
+        ws->reset();
+        return ws;
+    }
+    return std::make_unique<WriterState>();
+}
+
+void EnvImpl::releaseWriterState(std::unique_ptr<WriterState> ws, bool nested) noexcept
+{
+    if (!ws)
+        return;
+    const std::size_t cap = nested ? WriterState::kNestedRetainedScratchBytes
+                                   : WriterState::kRetainedScratchBytes;
+    ws->releaseScratch(cap);
+    if (writerPool.size() < kWriterPoolCap)
+        writerPool.push_back(std::move(ws));
 }
 
 /// Reuse a pooled transaction object, or add one to the pool. A pooled entry
@@ -584,19 +607,11 @@ void loadMeta(EnvImpl& e)
     // it counts only if they all arrived, and if not the commit before it is intact.
     const std::byte* base = e.region->m.base;
     const std::uint64_t size = e.region->m.size;
-    std::vector<std::byte> scratch;
     const auto landed = [&](unsigned slot) {
         const Meta& m = *found[slot];
         if (!metaSealed(m) || !sealedMetaChecked.load(std::memory_order_relaxed))
             return true;
-        return sealedMetaLanded(
-            m, slot, size,
-            [&](std::uint64_t at, void* out, std::size_t n) {
-                if (at + n > size)
-                    throw Error(ErrorCode::Corrupted, "sealed meta lists a page outside the file");
-                std::memcpy(out, base + at, n);
-            },
-            scratch);
+        return sealedMetaLandedMapped(m, slot, base, size);
     };
     const Meta* best = nullptr;
     unsigned bestSlot = 0;

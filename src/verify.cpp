@@ -277,9 +277,11 @@ void checkIntegrity(Txn& t)
         if (k.size() != kFreeKeyBytes)
             throw Error(ErrorCode::Corrupted, "invalid free-list key length");
         const TxnImpl::GcKey key(freeKeyTxn(k), freeKeyChunk(k));
-        const auto& consumedKeys = impl->root()->consumed;
-        if (std::find(consumedKeys.begin(), consumedKeys.end(), key) != consumedKeys.end())
-            continue;
+        if (impl->root()->w) {
+            const auto& consumedKeys = impl->root()->w->consumed;
+            if (std::find(consumedKeys.begin(), consumedKeys.end(), key) != consumedKeys.end())
+                continue;
+        }
         std::size_t n = 0;
         if (!forEachFreePage(cursorValue(fc), freeChunkLimit(impl->pageSize()), n,
                              [&](PageNo page) { c.claim(page); }))

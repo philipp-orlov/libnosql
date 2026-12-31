@@ -27,54 +27,20 @@ TxnImpl::~TxnImpl()
     releaseResources();
 }
 
-/// Give back everything heavy once the transaction is over, so a handle that
-/// outlives it keeps only enough state to report ErrorCode::BadTransaction.
-void TxnImpl::releaseResources()
+void WriterState::releaseScratch(std::size_t budget) noexcept
 {
-    // Buffers go back to the env's recycler rather than to the system
-    // allocator: page-sized blocks churning through malloc for months is what
-    // fragments a long-running process.
-    // Every owned buffer came from env->buffers, so `owned` is empty
-    // whenever `env` is not set. One lock and one counter update for the
-    // whole list: a large commit hands back tens of thousands at once.
-    // A read transaction holds none of what follows: it ends, and begins again, without the walk through
-    // the write transaction's containers.
-    if (readOnly && owned.empty() && dirty.empty() && spilled.empty()) {
-        region.reset();
-        seen.clear();
-        parent = nullptr;
-        child = nullptr;
-        return;
-    }
-    if (!owned.empty() && env) {
-        std::uint64_t bytes = 0;
-        for (const auto& [buf, npages] : owned)
-            bytes += env->buffers.allocationSize(npages);
-        env->buffers.release(owned.data(), owned.size());
-        env->dirtyBytes.fetch_sub(bytes - spilledBytes, std::memory_order_relaxed);
-    }
-    owned.clear();
-    if (holdsBuffers) {
-        holdsBuffers = false;
-        env->buffers.unhold();
-    }
+    seen.clear();
     spilledBytes = 0;
     if (!spilled.empty())
-        spilled.release();  // a spilling transaction's table is not worth keeping
+        spilled.release();
     spillPool.clear();
-    spillList.clear();
-    spillGone.clear();
-    // `pool` and `runPool` only ever hold buffers that are also in `owned`,
-    // so dropping the references here is enough.
     pool.clear();
     runPool.clear();
     dirty.clear();
     loose.clear();
     retiredLocal.clear();
     pending.clear();
-    flushList.clear();
     flushRuns.clear();
-    flushSpans.clear();
     manifest.clear();
     gcKeys.clear();
     gcAdd.clear();
@@ -84,8 +50,11 @@ void TxnImpl::releaseResources()
     carryNext.clear();
     reclaim.clear();
     consumed.clear();
+    inlinePages.clear();
     occWritten.clear();
-    std::size_t remaining = kRetainedScratchBytes;
+    clearEdges();
+
+    std::size_t remaining = budget;
     if (dirty.retainedBytes() > remaining)
         dirty.release();
     else
@@ -104,9 +73,7 @@ void TxnImpl::releaseResources()
     trim(loose);
     trim(pending);
     trim(retiredLocal);
-    trim(flushList);
     trim(flushRuns);
-    trim(flushSpans);
     trim(manifest);
     trim(gcKeys);
     trim(gcAdd);
@@ -116,12 +83,70 @@ void TxnImpl::releaseResources()
     trim(reclaim);
     trim(consumed);
     trim(carryNext);
+    trim(inlinePages);
     trim(occWritten);
     trim(spillPool);
-    trim(spillList);
-    trim(spillGone);
+}
+
+void WriterState::reset() noexcept
+{
+    savedRoots = {};
+    manifestFits = false;
+    holdsBuffers = false;
+    freeTreeDelta = 0;
+    reclaimPos = 0;
+    reclaimNext = 0;
+    reclaimNextChunk = 0;
+    reclaimSkip = {0, 0};
+    oldest = 0;
+    readersOldest = 0;
+    exemptEpoch = 0;
+    reclaimDrained = false;
+    inlineAbsorbed = false;
+    inlineOurs = false;
+    inlineExempt = false;
+    inlineOursExempt = false;
+    noAbsorb = false;
+    noSpend = false;
+    occTrack = false;
+    occUnknown = false;
+    occLastDbi = ~0u;
+    prefixFormat = false;
+    maintenance = false;
+    std::fill(std::begin(checkedHere), std::end(checkedHere), PageNo(0));
+    checkedAt = 0;
+    clearEdges();
+}
+
+/// Give back everything heavy once the transaction is over, so a handle that
+/// outlives it keeps only enough state to report ErrorCode::BadTransaction.
+void TxnImpl::releaseResources()
+{
+    if (!w) {
+        region.reset();
+        parent = nullptr;
+        child = nullptr;
+        return;
+    }
+    WriterState& ws = *w;
+    if (!ws.owned.empty() && env) {
+        std::uint64_t bytes = 0;
+        for (const auto& [buf, npages] : ws.owned)
+            bytes += env->buffers.allocationSize(npages);
+        env->buffers.release(ws.owned.data(), ws.owned.size());
+        env->dirtyBytes.fetch_sub(bytes - ws.spilledBytes, std::memory_order_relaxed);
+    }
+    ws.owned.clear();
+    if (ws.holdsBuffers && env) {
+        ws.holdsBuffers = false;
+        env->buffers.unhold();
+    }
+    const bool isNested = parent != nullptr;
+    if (env)
+        env->releaseWriterState(std::move(w), isNested);
+    else
+        ws.releaseScratch(WriterState::kRetainedScratchBytes);
     region.reset();
-    seen.clear();
     parent = nullptr;
     child = nullptr;
 }
@@ -142,28 +167,6 @@ void TxnImpl::reset()
     txnid = 0;
     lastPgno = 0;
     namedDbs = 0;
-    reclaimPos = 0;
-    reclaimNext = 0;
-    reclaimNextChunk = 0;
-    reclaimSkip = {0, 0};
-    oldest = 0;
-    readersOldest = 0;
-    exemptEpoch = 0;
-    freeTreeDelta = 0;
-    reclaimDrained = false;
-    inlineAbsorbed = false;
-    inlineOurs = false;
-    inlinePages.clear();
-    inlineExempt = false;
-    inlineOursExempt = false;
-    std::fill(std::begin(checkedHere), std::end(checkedHere), PageNo(0));
-    noAbsorb = false;
-    noSpend = false;
-    occTrack = false;
-    occUnknown = false;
-    occLastDbi = ~0u;
-    prefixFormat = false;
-    maintenance = false;
     seq = 1;
 }
 
@@ -188,7 +191,6 @@ void TxnImpl::loadSnapshot(const Meta& snapshot, std::shared_ptr<MappedRegion> m
     for (DbSlot& slot : dbs) {
         slot.name.clear();
         slot.dirty = 0;
-        slot.edgeDepth = 0;
     }
     dbs[kFreeDbi].tree = meta.freeTree;
     dbs[kMainDbi].tree = meta.mainTree;
@@ -214,6 +216,7 @@ void chargeDirty(const EnvImpl* env, std::uint64_t bytes)
 Page* TxnImpl::reuseRun(unsigned npages)
 {
     const std::size_t size = env->buffers.allocationSize(npages);
+    auto& runPool = w->runPool;
     for (std::size_t i = 0; i < runPool.size(); ++i) {
         if (env->buffers.allocationSize(runPool[i].second) == size) {
             Page* buf = runPool[i].first;
@@ -229,6 +232,7 @@ Page* TxnImpl::allocBuffer(PageNo p, std::uint16_t flags, unsigned npages)
 {
     // The page numbers are already taken. If no buffer can be had for them, hand them back
     // through `loose` (room is made first, so the handing back cannot itself fail).
+    auto& loose = w->loose;
     const std::size_t need = loose.size() + npages;
     if (loose.capacity() < need)
         loose.reserve(std::max(need, loose.capacity() * 2));
@@ -243,27 +247,28 @@ Page* TxnImpl::allocBuffer(PageNo p, std::uint16_t flags, unsigned npages)
 
 Page* TxnImpl::allocBufferRaw(PageNo p, std::uint16_t flags, unsigned npages)
 {
+    WriterState& ws = *w;
     Page* buf = nullptr;
-    if (npages == 1 && !pool.empty()) {
+    if (npages == 1 && !ws.pool.empty()) {
         // Freed earlier in this same transaction, so it is already in `owned`.
-        buf = pool.back();
-        pool.pop_back();
+        buf = ws.pool.back();
+        ws.pool.pop_back();
     } else if (Page* run = npages > 1 ? reuseRun(npages) : nullptr) {
         buf = run;  // in `owned` and counted already, like `pool`'s
-    } else if (npages == 1 && !spillPool.empty()) {
+    } else if (npages == 1 && !ws.spillPool.empty()) {
         // Also in `owned`, but its memory went back to the OS: counted again.
         const auto bytes = env->buffers.allocationSize(1);
         chargeDirty(env, bytes);
-        buf = spillPool.back();
-        spillPool.pop_back();
-        spilledBytes -= bytes;
+        buf = ws.spillPool.back();
+        ws.spillPool.pop_back();
+        ws.spilledBytes -= bytes;
         env->dirtyBytes.fetch_add(bytes, std::memory_order_relaxed);
     } else {
         const auto bytes = env->buffers.allocationSize(npages);
         chargeDirty(env, bytes);
         buf = env->buffers.acquire(npages);
         try {
-            owned.emplace_back(buf, npages);
+            ws.owned.emplace_back(buf, npages);
         } catch (...) {
             env->buffers.release(buf, npages);
             throw;
@@ -272,7 +277,7 @@ Page* TxnImpl::allocBufferRaw(PageNo p, std::uint16_t flags, unsigned npages)
     }
     buf->pgno = p;
     buf->flags = flags;
-    dirty.set(p, buf);
+    ws.dirty.set(p, buf);
     if (!(flags & P_BRANCH))
         env->spillExhausted = false;  // something a spill could write again
     return buf;
@@ -286,13 +291,14 @@ namespace {
 /// buffer from the heap whenever both parts are non-empty.
 void mergeReclaimed(TxnImpl* t, std::size_t joined)
 {
-    std::vector<PageNo>& rc = t->reclaim;
-    std::vector<PageNo>& out = t->gcAcc;
-    out.resize(rc.size() - t->reclaimPos);
-    std::merge(rc.begin() + std::ptrdiff_t(t->reclaimPos), rc.begin() + std::ptrdiff_t(joined),
+    WriterState& ws = *t->w;
+    std::vector<PageNo>& rc = ws.reclaim;
+    std::vector<PageNo>& out = ws.gcAcc;
+    out.resize(rc.size() - ws.reclaimPos);
+    std::merge(rc.begin() + std::ptrdiff_t(ws.reclaimPos), rc.begin() + std::ptrdiff_t(joined),
                rc.begin() + std::ptrdiff_t(joined), rc.end(), out.begin());
     rc.swap(out);
-    t->reclaimPos = 0;
+    ws.reclaimPos = 0;
 }
 
 /// Whether this writer may recycle the GC entry (key, chunk). Beyond
@@ -300,10 +306,11 @@ void mergeReclaimed(TxnImpl* t, std::size_t joined)
 /// written under the current durable commit qualify.
 bool reclaimable(const TxnImpl* t, TxnId key, std::uint64_t chunk) noexcept
 {
-    if (key <= t->oldest)
+    const WriterState& ws = *t->w;
+    if (key <= ws.oldest)
         return true;
-    return key <= t->readersOldest && isExemptChunk(chunk) &&
-           exemptEpochOf(chunk) == t->exemptEpoch;
+    return key <= ws.readersOldest && isExemptChunk(chunk) &&
+           exemptEpochOf(chunk) == ws.exemptEpoch;
 }
 
 /// `p`, read from the free list, checked before the allocator may hand it out:
@@ -317,24 +324,25 @@ PageNo freePageNumber(const TxnImpl* t, PageNo p)
 
 /// Absorbs the snapshot's inline entry into the reclaim list if this writer
 /// may: it was retired at or before `oldest`, or it lists only pages no
-/// durable snapshot names (TxnImpl::inlineExempt) and readers allow it, the
+/// durable snapshot names (WriterState::inlineExempt) and readers allow it, the
 /// rule for an exempt chunk. Costs no tree access.
 bool absorbInline(TxnImpl* t)
 {
-    if (t->inlineAbsorbed || !t->meta.inlineCount)
+    WriterState& ws = *t->w;
+    if (ws.inlineAbsorbed || !t->meta.inlineCount)
         return false;
-    if (t->meta.inlineTxn > t->oldest && !(t->inlineExempt && t->meta.inlineTxn <= t->readersOldest))
+    if (t->meta.inlineTxn > ws.oldest && !(ws.inlineExempt && t->meta.inlineTxn <= ws.readersOldest))
         return false;
     const std::size_t d = t->meta.deferredCount, n = t->meta.inlineCount;
     if (d + n > t->meta.deferredPages.size())
         throw Error(ErrorCode::Corrupted, "invalid inline free-list count");
-    const std::size_t joined = t->reclaim.size();
-    t->reclaim.resize(joined + n);
+    const std::size_t joined = ws.reclaim.size();
+    ws.reclaim.resize(joined + n);
     for (std::size_t i = 0; i < n; ++i)
-        t->reclaim[joined + i] = freePageNumber(t, t->meta.deferredPages[d + i]);
-    std::sort(t->reclaim.begin() + std::ptrdiff_t(joined), t->reclaim.end());
+        ws.reclaim[joined + i] = freePageNumber(t, t->meta.deferredPages[d + i]);
+    std::sort(ws.reclaim.begin() + std::ptrdiff_t(joined), ws.reclaim.end());
     mergeReclaimed(t, joined);
-    t->inlineAbsorbed = true;
+    ws.inlineAbsorbed = true;
     return true;
 }
 
@@ -342,19 +350,20 @@ bool absorbInline(TxnImpl* t)
 /// transaction no live snapshot can still see are eligible.
 bool reclaimMore(TxnImpl* t)
 {
-    if (t->noAbsorb)
+    WriterState& ws = *t->w;
+    if (ws.noAbsorb)
         return false;
     // The snapshot's inline entry first.
     if (absorbInline(t))
         return true;
-    if (t->reclaimDrained)
+    if (ws.reclaimDrained)
         return false;
     CursorImpl c;
     c.txn = t;
     c.dbi = kFreeDbi;
-    const FreeKey from = freeKey(t->reclaimNext, t->reclaimNextChunk);
+    const FreeKey from = freeKey(ws.reclaimNext, ws.reclaimNextChunk);
     if (!cursorSeek(c, from.slice())) {
-        t->reclaimDrained = true;
+        ws.reclaimDrained = true;
         return false;
     }
     TxnId key;
@@ -366,7 +375,7 @@ bool reclaimMore(TxnImpl* t)
     // Everything the scan passes over is above `oldest` and waits for a sync or
     // for another durable commit's epoch; the next scan under the same bounds
     // starts where this one stops (EnvImpl::reclaimSkip).
-    const auto passedTo = [t](TxnImpl::GcKey to) { t->reclaimSkip = std::max(t->reclaimSkip, to); };
+    const auto passedTo = [&ws](TxnImpl::GcKey to) { ws.reclaimSkip = std::max(ws.reclaimSkip, to); };
     bool jumped = false;
     for (;;) {
         const Slice k = cursorKey(c);
@@ -374,47 +383,47 @@ bool reclaimMore(TxnImpl* t)
             throw Error(ErrorCode::Corrupted, "invalid free-list key length");
         key = freeKeyTxn(k);
         chunk = freeKeyChunk(k);
-        if (key > t->readersOldest) {
+        if (key > ws.readersOldest) {
             passedTo({key, chunk});
-            t->reclaimDrained = true;
+            ws.reclaimDrained = true;
             return false;
         }
         if (reclaimable(t, key, chunk))
             break;
         // Waits for the next sync; this transaction passes over it.
-        if (!jumped && TxnImpl::GcKey(key, chunk) < t->reclaimSkip) {
+        if (!jumped && TxnImpl::GcKey(key, chunk) < ws.reclaimSkip) {
             jumped = true;
-            if (!cursorSeek(c, freeKey(t->reclaimSkip.first, t->reclaimSkip.second).slice())) {
-                t->reclaimDrained = true;
+            if (!cursorSeek(c, freeKey(ws.reclaimSkip.first, ws.reclaimSkip.second).slice())) {
+                ws.reclaimDrained = true;
                 return false;
             }
             continue;
         }
         if (!cursorNext(c)) {
             passedTo(after(key, chunk));
-            t->reclaimDrained = true;
+            ws.reclaimDrained = true;
             return false;
         }
     }
-    if (key > t->oldest)
+    if (key > ws.oldest)
         passedTo(after(key, chunk));
     const Slice v = cursorValue(c);
     std::size_t n = 0;
-    const std::size_t joined = t->reclaim.size();
+    const std::size_t joined = ws.reclaim.size();
     if (!forEachFreePage(v, freeChunkLimit(t->pageSize()), n, [](PageNo) {}))
         throw Error(ErrorCode::Corrupted, "invalid free-list value");
-    t->reclaim.resize(joined + n);
+    ws.reclaim.resize(joined + n);
     std::size_t index = joined;
-    forEachFreePage(v, n, n, [&](PageNo p) { t->reclaim[index++] = freePageNumber(t, p); });
+    forEachFreePage(v, n, n, [&](PageNo p) { ws.reclaim[index++] = freePageNumber(t, p); });
     // Keep the unspent part fully ordered, not just the new tail: allocating a
     // multi-page overflow run scans it for a contiguous stretch.
-    std::sort(t->reclaim.begin() + std::ptrdiff_t(joined), t->reclaim.end());
+    std::sort(ws.reclaim.begin() + std::ptrdiff_t(joined), ws.reclaim.end());
     mergeReclaimed(t, joined);
-    t->consumed.emplace_back(key, chunk);
-    t->freeTreeDelta -= std::int64_t(n);
+    ws.consumed.emplace_back(key, chunk);
+    ws.freeTreeDelta -= std::int64_t(n);
     // Resume after this chunk; past the last chunk number, at the next id.
-    t->reclaimNext = chunk == kInlineChunk ? key + 1 : key;
-    t->reclaimNextChunk = chunk == kInlineChunk ? 0 : chunk + 1;
+    ws.reclaimNext = chunk == kInlineChunk ? key + 1 : key;
+    ws.reclaimNextChunk = chunk == kInlineChunk ? 0 : chunk + 1;
     return n > 0;
 }
 
@@ -428,7 +437,7 @@ void refreshRegion(TxnImpl* t, const std::shared_ptr<MappedRegion>& r)
     for (TxnImpl* x = t; x; x = x->parent) {
         if (x->region == r)
             continue;
-        root->seen.push_back(std::move(x->region));
+        root->w->seen.push_back(std::move(x->region));
         x->region = r;
     }
 }
@@ -437,22 +446,23 @@ void refreshRegion(TxnImpl* t, const std::shared_ptr<MappedRegion>& r)
 
 PageNo TxnImpl::allocPages(unsigned count)
 {
-    if (count == 1 && !loose.empty()) {
-        const PageNo p = loose.back();
-        loose.pop_back();
+    if (count == 1 && !w->loose.empty()) {
+        const PageNo p = w->loose.back();
+        w->loose.pop_back();
         return p;
     }
 
     TxnImpl* r = root();
+    WriterState& rw = *r->w;
     // Scanning for a contiguous run is linear in the reclaim list, so cap how
     // much a single multi-page request may absorb-and-rescan. Falling
     // through to the end of the file is always correct, and those pages come
     // back through the free list like any others.
     constexpr int kRunScanBudget = 4;
     for (int attempt = 0;; ++attempt) {
-        auto& rc = r->reclaim;
-        std::size_t& pos = r->reclaimPos;
-        if (!r->noSpend && pos < rc.size()) {
+        auto& rc = rw.reclaim;
+        std::size_t& pos = rw.reclaimPos;
+        if (!rw.noSpend && pos < rc.size()) {
             if (count == 1) {
                 const PageNo p = rc[pos++];
                 if (env->deferredMeta())
@@ -500,34 +510,35 @@ PageNo TxnImpl::allocPages(unsigned count)
 
 void TxnImpl::freePage(PageNo p, unsigned count)
 {
-    if (Page* buf = dirty.find(p)) {
+    WriterState& ws = *w;
+    if (Page* buf = ws.dirty.find(p)) {
         // Ours: nothing committed points at it, so it is reusable right away.
-        dirty.erase(p);
+        ws.dirty.erase(p);
         recycle(buf, count);
         for (unsigned k = 0; k < count; ++k)
-            loose.push_back(p + k);
+            ws.loose.push_back(p + k);
         return;
     }
-    if (Page* buf = spilled.find(p)) {
+    if (Page* buf = ws.spilled.find(p)) {
         // Ours as well; only the bytes went to the file early.
-        spilled.erase(p);
+        ws.spilled.erase(p);
         if (count == 1 && buf != releasedBuffer())
-            spillPool.push_back(buf);
+            ws.spillPool.push_back(buf);
         for (unsigned k = 0; k < count; ++k)
-            loose.push_back(p + k);
+            ws.loose.push_back(p + k);
         return;
     }
     for (TxnImpl* a = parent; a; a = a->parent) {
-        if (a->dirty.find(p) || a->spilled.find(p)) {
+        if (a->w->dirty.find(p) || a->w->spilled.find(p)) {
             // An ancestor's private page: only reusable once we commit into it.
             for (unsigned k = 0; k < count; ++k)
-                retiredLocal.push_back(p + k);
+                ws.retiredLocal.push_back(p + k);
             return;
         }
     }
     // Part of a committed snapshot: has to go through the GC tree.
     for (unsigned k = 0; k < count; ++k)
-        pending.push_back(p + k);
+        ws.pending.push_back(p + k);
 }
 
 // ---------------------------------------------------------------- commit ---
@@ -582,152 +593,102 @@ void putFreeChunk(CursorImpl& c, Slice key, const PageNo* pages, std::size_t n, 
 /// procedure cannot feed on its own output.
 void updateFreelist(TxnImpl* t)
 {
-    // Keep room to copy a free-tree path and split it before absorption is
-    // disabled -- and, for a commit that will write chunks of its own rather
-    // than an inline entry, about half a page per chunk. Otherwise small
-    // commits can spend the inline free entry, then extend the file for GC
-    // bookkeeping while older free chunks go unused.
-    // At most this many of our retired pages go inline, leaving room in the
-    // meta page's shared array for pages a commit frees too late (deferred).
+    WriterState& ws = *t->w;
     constexpr std::size_t kInlineMax = 16;
-    // Under Lazy and None, what this commit absorbed and did not spend goes
-    // back under `oldest`, which no absorbed entry is newer than, instead of
-    // under our own id: there it would wait for the next sync although no
-    // snapshot that matters names it. The chunk numbers carry our id, so no
-    // other commit writes the same keys (see remainderChunk).
     const bool keepReusable = t->env->deferredMeta() && t->txnid < kRemainderTxnLimit;
 
-    // A small commit under Lazy or None whose retired pages no durable
-    // snapshot names, and which took nothing from the tree, leaves the tree
-    // alone: those pages and the unspent ones go into the inline entry, which
-    // the next writer may take as it would an exempt chunk. Such commits in a
-    // row then write no free-tree page at all.
     bool offTree = false;
-    if (keepReusable && t->consumed.empty()) {
+    if (keepReusable && ws.consumed.empty()) {
         absorbInline(t);
-        if (t->inlineAbsorbed || !t->meta.inlineCount) {
+        if (ws.inlineAbsorbed || !t->meta.inlineCount) {
             const std::vector<PageNo>& carried = t->env->carryOver;
-            const std::size_t unspent = t->reclaim.size() - t->reclaimPos;
-            offTree = t->pending.size() + t->loose.size() + carried.size() + unspent <= kInlineMax;
+            const std::size_t unspent = ws.reclaim.size() - ws.reclaimPos;
+            offTree = ws.pending.size() + ws.loose.size() + carried.size() + unspent <= kInlineMax;
             const auto born = [t](PageNo p) { return t->env->isBorn(p); };
-            offTree = offTree && std::all_of(t->pending.begin(), t->pending.end(), born) &&
-                      std::all_of(t->loose.begin(), t->loose.end(), born) &&
+            offTree = offTree && std::all_of(ws.pending.begin(), ws.pending.end(), born) &&
+                      std::all_of(ws.loose.begin(), ws.loose.end(), born) &&
                       std::all_of(carried.begin(), carried.end(), born);
         }
     }
 
     if (!offTree && t->treeAt(kFreeDbi).root != kInvalidPage) {
         const std::size_t chunkPages = freeChunkPages(t->pageSize());
-        const std::size_t retired = t->pending.size() + t->loose.size();
+        const std::size_t retired = ws.pending.size() + ws.loose.size();
         const std::size_t chunkReserve =
             retired > 16 ? (retired + chunkPages - 1) / chunkPages / 2 + 1 : 0;
         const std::size_t reserve = 2 * (std::size_t(t->treeAt(kFreeDbi).depth) + 1) + chunkReserve;
-        while (t->reclaim.size() - t->reclaimPos + t->loose.size() < reserve)
+        while (ws.reclaim.size() - ws.reclaimPos + ws.loose.size() < reserve)
             if (!reclaimMore(t))
                 break;
     }
 
-    // Stop absorbing new GC entries -- the delete pass below has already run,
-    // so a newly absorbed key would have nobody to remove it -- but keep
-    // spending the ones already absorbed. Without that, a commit would have to
-    // take its own bookkeeping pages from the end of the file, and the store
-    // would grow by a few pages on every single commit, for ever.
-    t->noAbsorb = true;
-
-    // The environment's list stays as it is until this commit is published.
-    t->pending.insert(t->pending.end(), t->env->carryOver.begin(), t->env->carryOver.end());
+    ws.noAbsorb = true;
+    ws.pending.insert(ws.pending.end(), t->env->carryOver.begin(), t->env->carryOver.end());
 
     CursorImpl c;
     c.txn = t;
     c.dbi = kFreeDbi;
 
-    // Absorbed chunks must go, and they must go now: their pages have been
-    // handed out or are about to be re-listed, so a surviving key would list
-    // them twice.
-    t->gcKeys.clear();
-    t->gcKeys.swap(t->consumed);
-    for (const TxnImpl::GcKey& key : t->gcKeys)
+    ws.gcKeys.clear();
+    ws.gcKeys.swap(ws.consumed);
+    for (const TxnImpl::GcKey& key : ws.gcKeys)
         treeDel(c, freeKey(key.first, key.second).slice());
 
-    // An inline entry a reader still pins moves into the tree as an ordinary
-    // entry, freeing the inline slot for ours. Its transaction may have tree
-    // chunks of its own (0, 1, ...), so it takes a chunk number no commit
-    // writes.
-    if (!t->inlineAbsorbed && t->meta.inlineCount) {
+    if (!ws.inlineAbsorbed && t->meta.inlineCount) {
         const std::size_t d = t->meta.deferredCount, n = t->meta.inlineCount;
         if (d + n > t->meta.deferredPages.size())
             throw Error(ErrorCode::Corrupted, "invalid inline free-list count");
         WritableSlice w;
-        // One that lists only pages no durable snapshot names stays what it
-        // is, an exempt chunk of its transaction, which wrote none itself.
-        const std::uint64_t chunk = t->inlineExempt ? exemptChunk(t->exemptEpoch, 0) : kInlineChunk;
+        const std::uint64_t chunk = ws.inlineExempt ? exemptChunk(ws.exemptEpoch, 0) : kInlineChunk;
         if (!treePut(c, freeKey(t->meta.inlineTxn, chunk).slice(), Slice(nullptr, n * sizeof(PageNo)),
                      PutMode::InsertUnique, &w))
             throw Error(ErrorCode::Corrupted, "inline free-list entry is already in the tree");
         for (std::size_t i = 0; i < n; ++i)
             writeLittle(w.data() + i * sizeof(PageNo), PageNo(t->meta.deferredPages[d + i]));
-        t->inlineAbsorbed = true;
-        t->freeTreeDelta += std::int64_t(n);
+        ws.inlineAbsorbed = true;
+        ws.freeTreeDelta += std::int64_t(n);
     }
-    t->inlineOurs = false;
-    t->inlinePages.clear();
+    ws.inlineOurs = false;
+    ws.inlinePages.clear();
 
-    // Record, under this transaction's id, everything it retired plus whatever
-    // it absorbed and did not spend, in chunks small enough to sit inline in a
-    // leaf. Both sets move while we write them -- writing the entries
-    // allocates and frees pages of its own -- so rewrite until a pass changes
-    // neither, at which point the entries are exact.
-    std::vector<PageNo>& freed = t->gcAdd;
-    std::vector<PageNo>& acc = t->gcAcc;
+    std::vector<PageNo>& freed = ws.gcAdd;
+    std::vector<PageNo>& acc = ws.gcAcc;
     freed.clear();
     const std::size_t chunkPages = freeChunkPages(t->pageSize());
-    // Runs only where every build that opens the store reads them.
-    const bool runs = metaVersion(t->meta) >= kFormatPrefix || t->prefixFormat;
-    std::size_t written = 0;  ///< chunks currently recorded under our id
+    const bool runs = metaVersion(t->meta) >= kFormatPrefix || ws.prefixFormat;
+    std::size_t written = 0;
     constexpr int kMaxRounds = 8;
     bool inlineFreed = false;
-    bool inlineExempt = false;  ///< what goes inline is reusable as an exempt chunk is
-    std::vector<PageNo>& remainder = t->gcRemainder;
-    std::size_t writtenOld = 0;     ///< chunks currently recorded under `oldest`
-    std::size_t writtenExempt = 0;  ///< exempt chunks currently recorded under our id
-    std::size_t listed = 0;         ///< pages the chunks written so far list
+    bool inlineExempt = false;
+    std::vector<PageNo>& remainder = ws.gcRemainder;
+    std::size_t writtenOld = 0;
+    std::size_t writtenExempt = 0;
+    std::size_t listed = 0;
     static const std::vector<PageNo> kNone;
-    // Of what this commit retired, the pages handed out since the last sync
-    // are named by no durable snapshot: they go into exempt chunks, which only
-    // readers hold back. The rest waits for the next sync.
-    std::vector<PageNo>& pinned = t->gcPinned;
-    std::vector<PageNo>& exempt = t->gcExempt;
+    std::vector<PageNo>& pinned = ws.gcPinned;
+    std::vector<PageNo>& exempt = ws.gcExempt;
     const std::vector<PageNo>* retired = &freed;
     for (int round = 0;; ++round) {
-        freed.insert(freed.end(), t->pending.begin(), t->pending.end());
-        t->pending.clear();
-        freed.insert(freed.end(), t->loose.begin(), t->loose.end());
-        t->loose.clear();
+        freed.insert(freed.end(), ws.pending.begin(), ws.pending.end());
+        ws.pending.clear();
+        freed.insert(freed.end(), ws.loose.begin(), ws.loose.end());
+        ws.loose.clear();
 
-        const std::size_t spent = t->reclaimPos;
-        const std::size_t left = t->reclaim.size();
+        const std::size_t spent = ws.reclaimPos;
+        const std::size_t left = ws.reclaim.size();
 
-        // `freed` is short and unordered; the unspent reclaim list is already
-        // sorted, so one merge yields the sorted, duplicate-free union.
         std::sort(freed.begin(), freed.end());
         freed.erase(std::unique(freed.begin(), freed.end()), freed.end());
-        const auto remainderBegin = t->reclaim.begin() + std::ptrdiff_t(t->reclaimPos);
-        acc.resize(freed.size() + std::size_t(t->reclaim.end() - remainderBegin));
+        const auto remainderBegin = ws.reclaim.begin() + std::ptrdiff_t(ws.reclaimPos);
+        acc.resize(freed.size() + std::size_t(ws.reclaim.end() - remainderBegin));
         const auto accEnd = std::set_union(freed.begin(), freed.end(), remainderBegin,
-                                           t->reclaim.end(), acc.begin());
+                                           ws.reclaim.end(), acc.begin());
         acc.resize(std::size_t(accEnd - acc.begin()));
 
-        // Last chance: freeze the reclaim list so this write is describing a set
-        // that cannot shift under it.
         if (round + 1 >= kMaxRounds)
-            t->noSpend = true;
+            ws.noSpend = true;
 
-        // The pages this transaction retired go into the meta page when there
-        // are few of them -- every commit writes that page anyway -- and only
-        // the unspent remainder of what it absorbed goes into the tree. The
-        // next small commit then absorbs the inline entry, needs nothing from
-        // the tree, and writes no free-list page at all.
-        assignGrowing(remainder, remainderBegin, t->reclaim.end());
+        assignGrowing(remainder, remainderBegin, ws.reclaim.end());
         const std::size_t oldChunks = (remainder.size() + chunkPages - 1) / chunkPages;
         const bool useOldKeys = keepReusable && oldChunks <= kRemainderChunks;
         pinned.clear();
@@ -739,16 +700,12 @@ void updateFreelist(TxnImpl* t)
             assignGrowing(pinned, freed.begin(), freed.end());
         }
         if (offTree && round == 0 && useOldKeys && pinned.empty() && acc.size() <= kInlineMax) {
-            // Nothing was taken from the tree and nothing goes into it: `acc`,
-            // the retired pages with the unspent ones, is the inline entry.
             assignGrowing(pinned, acc.begin(), acc.end());
             retired = &pinned;
             inlineFreed = !pinned.empty();
             inlineExempt = true;
             break;
         }
-        // Retired pages that are all exempt, and few, go inline as pinned ones
-        // do: the next writer takes them from there without a tree access.
         inlineExempt = useOldKeys && pinned.empty() && !exempt.empty() && exempt.size() <= kInlineMax;
         if (inlineExempt) {
             pinned.swap(exempt);
@@ -764,21 +721,21 @@ void updateFreelist(TxnImpl* t)
         for (std::size_t i = 0; i < exemptChunks; ++i) {
             const std::size_t first = i * chunkPages;
             const std::size_t n = std::min(chunkPages, exempt.size() - first);
-            putFreeChunk(c, freeKey(t->txnid, exemptChunk(t->exemptEpoch, i)).slice(),
+            putFreeChunk(c, freeKey(t->txnid, exemptChunk(ws.exemptEpoch, i)).slice(),
                          exempt.data() + first, n, runs);
         }
         for (std::size_t i = exemptChunks; i < writtenExempt; ++i)
-            treeDel(c, freeKey(t->txnid, exemptChunk(t->exemptEpoch, i)).slice());
+            treeDel(c, freeKey(t->txnid, exemptChunk(ws.exemptEpoch, i)).slice());
         writtenExempt = exemptChunks;
         const std::size_t keptOld = useOldKeys ? oldChunks : 0;
         for (std::size_t i = 0; i < keptOld; ++i) {
             const std::size_t first = i * chunkPages;
             const std::size_t n = std::min(chunkPages, remainder.size() - first);
-            putFreeChunk(c, freeKey(t->oldest, remainderChunk(t->txnid, i)).slice(),
+            putFreeChunk(c, freeKey(ws.oldest, remainderChunk(t->txnid, i)).slice(),
                          remainder.data() + first, n, runs);
         }
         for (std::size_t i = keptOld; i < writtenOld; ++i)
-            treeDel(c, freeKey(t->oldest, remainderChunk(t->txnid, i)).slice());
+            treeDel(c, freeKey(ws.oldest, remainderChunk(t->txnid, i)).slice());
         writtenOld = keptOld;
 
         const std::size_t chunks = (record.size() + chunkPages - 1) / chunkPages;
@@ -787,7 +744,6 @@ void updateFreelist(TxnImpl* t)
             const std::size_t n = std::min(chunkPages, record.size() - first);
             putFreeChunk(c, freeKey(t->txnid, i).slice(), record.data() + first, n, runs);
         }
-        // A previous round may have needed more chunks than this one.
         for (std::size_t i = chunks; i < written; ++i)
             treeDel(c, freeKey(t->txnid, i).slice());
         written = chunks;
@@ -795,40 +751,34 @@ void updateFreelist(TxnImpl* t)
         if (acc.empty())
             break;
 
-        const bool settled = t->pending.empty() && t->loose.empty() && t->reclaimPos == spent &&
-                             t->reclaim.size() == left;
+        const bool settled = ws.pending.empty() && ws.loose.empty() && ws.reclaimPos == spent &&
+                             ws.reclaim.size() == left;
         if (settled || round + 1 >= kMaxRounds)
             break;
     }
-    t->freeTreeDelta += std::int64_t(listed);
+    ws.freeTreeDelta += std::int64_t(listed);
     if (inlineFreed) {
-        assignGrowing(t->inlinePages, retired->begin(), retired->end());
-        t->inlineOurs = true;
-        t->inlineOursExempt = inlineExempt;
+        assignGrowing(ws.inlinePages, retired->begin(), retired->end());
+        ws.inlineOurs = true;
+        ws.inlineOursExempt = inlineExempt;
     }
 
-    // Pages freed too late to make it into the entry above roll into the next
-    // writer, which records them then. Until then they are referenced by
-    // nothing and listed nowhere, which is safe -- nothing can hand them out.
-    auto& carry = t->carryNext;
+    auto& carry = ws.carryNext;
     carry.clear();
-    carry.insert(carry.end(), t->pending.begin(), t->pending.end());
-    carry.insert(carry.end(), t->loose.begin(), t->loose.end());
-    // Both lists share the meta page's array: if they would not fit
-    // together, our retired pages join the deferred ones instead (the next
-    // writer records them under its own id, which is only more cautious).
-    if (t->inlineOurs && carry.size() + t->inlinePages.size() > t->meta.deferredPages.size()) {
-        carry.insert(carry.end(), t->inlinePages.begin(), t->inlinePages.end());
-        t->inlinePages.clear();
-        t->inlineOurs = false;
-        t->inlineOursExempt = false;
+    carry.insert(carry.end(), ws.pending.begin(), ws.pending.end());
+    carry.insert(carry.end(), ws.loose.begin(), ws.loose.end());
+    if (ws.inlineOurs && carry.size() + ws.inlinePages.size() > t->meta.deferredPages.size()) {
+        carry.insert(carry.end(), ws.inlinePages.begin(), ws.inlinePages.end());
+        ws.inlinePages.clear();
+        ws.inlineOurs = false;
+        ws.inlineOursExempt = false;
     }
-    t->pending.clear();
-    t->loose.clear();
-    t->reclaim.clear();
-    t->reclaimPos = 0;
-    t->noAbsorb = false;
-    t->noSpend = false;
+    ws.pending.clear();
+    ws.loose.clear();
+    ws.reclaim.clear();
+    ws.reclaimPos = 0;
+    ws.noAbsorb = false;
+    ws.noSpend = false;
 }
 
 /// How committed pages reach the file. Through the mapping, a page the kernel
@@ -866,6 +816,7 @@ unsigned sealForFile(Page* buf, std::size_t ps)
 void writePages(TxnImpl* t)
 {
     EnvImpl* e = t->env;
+    WriterState& ws = *t->w;
     const std::size_t ps = e->pageSize;
 
     {
@@ -876,39 +827,37 @@ void writePages(TxnImpl* t)
     }
     std::byte* base = t->region->m.base;
 
-    // Collect (Page number, buffer) once and sort by page number: the writes
-    // below then walk the file forwards, and the flush ranges coalesce.
-    std::vector<std::pair<PageNo, Page*>>& ids = t->flushList;
-    ids.clear();
-    ids.reserve(t->dirty.size() + t->spilled.size());
-    t->dirty.forEach([&](PageNo pn, Page* buf) { ids.emplace_back(pn, buf); });
-    // Spilled pages are in the file already, but the flush, the validation
-    // cache and the ship log need their runs like any other's.
-    t->spilled.forEach([&](PageNo pn, Page*) { ids.emplace_back(pn, nullptr); });
-    std::sort(ids.begin(), ids.end(),
+    // Collect (Page number, buffer) in arena scratch and sort by page number.
+    Arena::Scope scratchScope(e->writeScratch);
+    const std::size_t totalDirty = ws.dirty.size() + ws.spilled.size();
+    auto* ids = e->writeScratch.allocArray<std::pair<PageNo, Page*>>(totalDirty ? totalDirty : 1);
+    std::size_t idCount = 0;
+    ws.dirty.forEach([&](PageNo pn, Page* buf) { ids[idCount++] = {pn, buf}; });
+    ws.spilled.forEach([&](PageNo pn, Page*) { ids[idCount++] = {pn, nullptr}; });
+    std::sort(ids, ids + idCount,
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    std::vector<std::pair<PageNo, PageNo>>& runs = t->flushRuns;  // inclusive
+    std::vector<std::pair<PageNo, PageNo>>& runs = ws.flushRuns;  // inclusive
     runs.clear();
-    std::vector<os::Span>& spans = t->flushSpans;
-    spans.clear();
+    auto* spans = kWriteThroughMapping
+                      ? nullptr
+                      : e->writeScratch.allocArray<os::Span>(idCount ? idCount : 1);
+    std::size_t spanCount = 0;
     const auto writeSpans = [&] {
-        if (spans.empty())
+        if (!spanCount)
             return;
-        os::writeAtV(e->fd, runs.back().first * std::uint64_t(ps), spans.data(),
-                     unsigned(spans.size()));
-        spans.clear();
+        os::writeAtV(e->fd, runs.back().first * std::uint64_t(ps), spans, unsigned(spanCount));
+        spanCount = 0;
     };
     bool runSpilled = false;
-    // What a sealed commit's meta page lists: each page or run with its trailer.
-    std::vector<ManifestEntry>& manifest = t->manifest;
+    std::vector<ManifestEntry>& manifest = ws.manifest;
     manifest.clear();
-    t->manifestFits = e->sealed;
+    ws.manifestFits = e->sealed;
     const auto list = [&](PageNo p, unsigned n, const std::byte* bytes) {
-        if (!t->manifestFits)
+        if (!ws.manifestFits)
             return;
         if (n > kManifestRunMax || manifest.size() >= manifestCapacity(ps)) {
-            t->manifestFits = false;  // this commit flushes twice
+            ws.manifestFits = false;  // this commit flushes twice
             return;
         }
         ManifestEntry entry;
@@ -919,7 +868,9 @@ void writePages(TxnImpl* t)
     };
     if (e->sealed && manifest.capacity() < manifestCapacity(ps))
         manifest.reserve(manifestCapacity(ps));
-    for (const auto& [p, buf] : ids) {
+    for (std::size_t idx = 0; idx < idCount; ++idx) {
+        const PageNo p = ids[idx].first;
+        Page* buf = ids[idx].second;
         if (!buf) {
             const Page* written = e->mapPage(*t->region, p);
             const unsigned n = isOverflow(written) ? ovPages(written) : 1u;
@@ -938,14 +889,8 @@ void writePages(TxnImpl* t)
         }
         const unsigned n = sealForFile(buf, ps);
         list(p, n, reinterpret_cast<const std::byte*>(buf));
-        // Before the meta that publishes these bytes: the old bytes' check is forgotten, and the
-        // new bytes count as checked. This process made them and their seal together, so a
-        // check now would compare the two copies it just wrote. A page changed under the
-        // process afterwards is found as any other, at the next revalidateAfter() reset.
         e->validation.invalidate(p, n);
         e->validation.markValidated(p);
-        // Spans gather only behind the run's first page, so without the
-        // mapping a written page never joins a spilled page's run.
         if (!runs.empty() && runs.back().second + 1 == p && (kWriteThroughMapping || !runSpilled)) {
             runs.back().second = p + n - 1;
         } else {
@@ -960,7 +905,7 @@ void writePages(TxnImpl* t)
             os::recordMappedWrite(e->fd, p * std::uint64_t(ps), base + p * ps, std::size_t(n) * ps);
             os::observeIo(os::IoEvent::WriteProgress, std::size_t(n) * ps);
         } else {
-            spans.push_back(os::Span{buf, std::size_t(n) * ps});
+            spans[spanCount++] = os::Span{buf, std::size_t(n) * ps};
         }
     }
     if (!kWriteThroughMapping)
@@ -1027,20 +972,21 @@ void publishToReadersLocked(EnvImpl& e, const Meta& m)
 /// Makes a commit the one the next writer builds on. Caller holds mtx.
 void publishToWritersLocked(EnvImpl& e, TxnImpl* t, const Meta& m)
 {
+    WriterState& ws = *t->w;
     e.writerMeta = m;
     e.reclaimSkip.commit = m.commitId;
-    e.reclaimSkip.oldest = t->oldest;
-    e.reclaimSkip.epoch = t->exemptEpoch;
-    e.reclaimSkip.from = t->reclaimSkip;
+    e.reclaimSkip.oldest = ws.oldest;
+    e.reclaimSkip.epoch = ws.exemptEpoch;
+    e.reclaimSkip.from = ws.reclaimSkip;
     e.reclaimSkip.valid = true;
-    e.carryOver.swap(t->carryNext);
+    e.carryOver.swap(ws.carryNext);
     // The inline entry is ours, gone, or the snapshot's carried forward as it was.
-    if (t->inlineOurs || !m.inlineCount) {
-        e.inlineExemptTxn = t->inlineOurs && t->inlineOursExempt ? TxnId(m.inlineTxn) : 0;
-        e.inlineExemptEpoch = t->exemptEpoch;
+    if (ws.inlineOurs || !m.inlineCount) {
+        e.inlineExemptTxn = ws.inlineOurs && ws.inlineOursExempt ? TxnId(m.inlineTxn) : 0;
+        e.inlineExemptEpoch = ws.exemptEpoch;
     }
-    e.freeTreePages = std::uint64_t(std::int64_t(e.freeTreePages) + t->freeTreeDelta);
-    e.occLog.record(m.txnid, t->occTrack && !t->occUnknown ? &t->occWritten : nullptr);
+    e.freeTreePages = std::uint64_t(std::int64_t(e.freeTreePages) + ws.freeTreeDelta);
+    e.occLog.record(m.txnid, ws.occTrack && !ws.occUnknown ? &ws.occWritten : nullptr);
     // Every snapshot still validated against, a reader's or an optimistic
     // commit's, is at or after the oldest one held, and a new one starts at
     // the newest readers may see; entries at or before that can no longer
@@ -1112,16 +1058,12 @@ void flushOwnMeta(EnvImpl& e, TxnId id)
 TxnId writeMeta(TxnImpl* t)
 {
     EnvImpl* e = t->env;
+    WriterState& ws = *t->w;
     Meta m = t->meta;
     std::memcpy(m.magic, kMagic, sizeof m.magic);
-    // One device flush instead of two: the meta page goes out with the data it names
-    // and lists that data, so that a meta the device kept without all of it is found
-    // out when the store is opened. Only where this commit's pages fit the list.
-    const bool seal = e->sealed && t->manifestFits && !e->pipelined && e->dura == Durability::Safe;
-    // A store's version only rises: to 8 when it first holds P_PREFIX leaves, to 9
-    // with its first sealed commit. The sealed bit is this meta's alone.
+    const bool seal = e->sealed && ws.manifestFits && !e->pipelined && e->dura == Durability::Safe;
     std::uint32_t version = std::max<std::uint32_t>(
-        metaVersion(m), t->prefixFormat ? kFormatPrefix : kOldestFormatVersion);
+        metaVersion(m), ws.prefixFormat ? kFormatPrefix : kOldestFormatVersion);
     if (seal)
         version = kFormatSealed | kMetaSealed;
     m.version = version;
@@ -1136,22 +1078,19 @@ TxnId writeMeta(TxnImpl* t)
     m.parentId = t->meta.commitId;
     m.parentChecksum = t->meta.checksum;
     m.commitId = newIdentity();
-    // The inline slot: ours, or still the snapshot's entry if nothing
-    // absorbed or moved it (then it carries forward unchanged), or empty.
-    // Both share the array with the deferred pages, which go first.
-    const std::vector<PageNo>& carry = t->carryNext;
+    const std::vector<PageNo>& carry = ws.carryNext;
     const std::size_t d = t->meta.deferredCount;
-    const std::size_t inlineCount = t->inlineOurs        ? t->inlinePages.size()
-                                    : !t->inlineAbsorbed ? std::size_t(t->meta.inlineCount)
-                                                         : 0;
+    const std::size_t inlineCount = ws.inlineOurs         ? ws.inlinePages.size()
+                                    : !ws.inlineAbsorbed  ? std::size_t(t->meta.inlineCount)
+                                                          : 0;
     if (carry.size() + inlineCount > m.deferredPages.size())
         throw Error(ErrorCode::MapFull,
                     "deferred free-page budget exceeded; reduce transaction size");
     m.deferredPages = {};
     std::copy(carry.begin(), carry.end(), m.deferredPages.begin());
     TxnId inlineTxn = 0;
-    if (t->inlineOurs) {
-        std::copy(t->inlinePages.begin(), t->inlinePages.end(),
+    if (ws.inlineOurs) {
+        std::copy(ws.inlinePages.begin(), ws.inlinePages.end(),
                   m.deferredPages.begin() + std::ptrdiff_t(carry.size()));
         inlineTxn = t->txnid;
     } else if (inlineCount) {
@@ -1169,12 +1108,7 @@ TxnId writeMeta(TxnImpl* t)
         if (e->failed.load())
             throw Error(ErrorCode::BadTransaction,
                         "commit failed; close and reopen the environment");
-        // One barrier for this commit's data and for the previous commit's
-        // meta, still waiting for one; the runs name that page too, for the
-        // platforms that flush by range. Then this meta goes in without a
-        // barrier of its own, and the writer slot goes to the next writer,
-        // which builds on it. Readers see it once it lands.
-        assignGrowing(e->syncRuns, t->flushRuns.begin(), t->flushRuns.end());
+        assignGrowing(e->syncRuns, ws.flushRuns.begin(), ws.flushRuns.end());
         if (e->unflushedTxn)
             e->syncRuns.insert(e->syncRuns.begin(), {e->unflushedSlot, e->unflushedSlot});
         const std::int64_t began = steadyNs();
@@ -1200,18 +1134,12 @@ TxnId writeMeta(TxnImpl* t)
             throw Error(ErrorCode::BadTransaction,
                         "commit failed; close and reopen the environment");
         if (seal) {
-            // Meta and data under one barrier. Nothing this commit wrote is a page
-            // the durable snapshot names, and the meta goes into the slot that does
-            // not hold that snapshot's, so whatever part of it all the device keeps,
-            // the store opens on this commit or on the one before.
-            // What the slot holds goes back if the flush fails: a commit that reports
-            // failure must not be the one a reopened store shows.
             const unsigned slot = 1u - e->durableSlot;
             std::byte* page = t->region->m.base + std::size_t(slot) * e->pageSize;
             std::memcpy(e->metaUndo.data(), page, e->pageSize);
-            assignGrowing(e->syncRuns, t->flushRuns.begin(), t->flushRuns.end());
+            assignGrowing(e->syncRuns, ws.flushRuns.begin(), ws.flushRuns.end());
             e->syncRuns.insert(e->syncRuns.begin(), {slot, slot});
-            storeMeta(*e, t->region->m, m, &t->manifest);
+            storeMeta(*e, t->region->m, m, &ws.manifest);
             try {
                 os::flushData(e->fd, t->region->m, e->syncRuns, e->pageSize, e->commitFlush());
             } catch (...) {
@@ -1224,11 +1152,7 @@ TxnId writeMeta(TxnImpl* t)
             e->commitCv.notify_all();
             return 0;
         }
-        // A barrier, not a hint: it blocks until the data is off every
-        // write-back cache in the stack, so the meta write below cannot race
-        // it even if the OS, controller or drive reorder writes freely on
-        // either side. See docs/design.md, "Durability and the memory map".
-        os::flushData(e->fd, t->region->m, t->flushRuns, e->pageSize, e->commitFlush());
+        os::flushData(e->fd, t->region->m, ws.flushRuns, e->pageSize, e->commitFlush());
         // The same barrier carried the previous NoMetaSync meta to the device.
         if (e->unflushedTxn) {
             markDurable(*e, e->unflushedTxn, e->unflushedSlot);
@@ -1268,71 +1192,62 @@ TxnId writeMeta(TxnImpl* t)
 void commitNested(TxnImpl* t)
 {
     TxnImpl* p = t->parent;
+    WriterState& tw = *t->w;
+    WriterState& pw = *p->w;
 
-    t->dirty.forEach([&](PageNo pgno, Page* buf) { p->dirty.set(pgno, buf); });
-    t->spilled.forEach([&](PageNo pgno, Page* buf) { p->spilled.set(pgno, buf); });
-    p->owned.insert(p->owned.end(), t->owned.begin(), t->owned.end());
-    t->owned.clear();
-    p->pool.insert(p->pool.end(), t->pool.begin(), t->pool.end());
-    p->runPool.insert(p->runPool.end(), t->runPool.begin(), t->runPool.end());
-    p->spillPool.insert(p->spillPool.end(), t->spillPool.begin(), t->spillPool.end());
-    p->spilledBytes += t->spilledBytes;
-    t->spilledBytes = 0;
+    tw.dirty.forEach([&](PageNo pgno, Page* buf) { pw.dirty.set(pgno, buf); });
+    tw.spilled.forEach([&](PageNo pgno, Page* buf) { pw.spilled.set(pgno, buf); });
+    pw.owned.insert(pw.owned.end(), tw.owned.begin(), tw.owned.end());
+    tw.owned.clear();
+    pw.pool.insert(pw.pool.end(), tw.pool.begin(), tw.pool.end());
+    pw.runPool.insert(pw.runPool.end(), tw.runPool.begin(), tw.runPool.end());
+    pw.spillPool.insert(pw.spillPool.end(), tw.spillPool.begin(), tw.spillPool.end());
+    pw.spilledBytes += tw.spilledBytes;
+    tw.spilledBytes = 0;
 
-    // Pages the child copied away from. One of the parent's own private pages
-    // is now unreachable everywhere and can be reused at once. A page private
-    // to an older ancestor is still reachable from that ancestor -- the parent
-    // may yet abort -- so it stays retired until the parent commits into the
-    // level that owns it.
-    const std::vector<PageNo>& retired = t->retiredLocal;
+    const std::vector<PageNo>& retired = tw.retiredLocal;
     for (std::size_t i = 0; i < retired.size(); ++i) {
         const PageNo pgno = retired[i];
-        if (Page* buf = p->dirty.find(pgno)) {
-            // An overflow run is retired page by page but held under its first
-            // page: the whole run is free, and the rest of it follows here.
+        if (Page* buf = pw.dirty.find(pgno)) {
             const unsigned n = isOverflow(buf) ? ovPages(buf) : 1u;
             p->recycle(buf, n);
-            p->dirty.erase(pgno);
+            pw.dirty.erase(pgno);
             for (unsigned k = 0; k < n; ++k)
-                p->loose.push_back(pgno + k);
+                pw.loose.push_back(pgno + k);
             while (i + 1 < retired.size() && retired[i + 1] > pgno && retired[i + 1] < pgno + n)
                 ++i;
-        } else if (Page* gone = p->spilled.find(pgno)) {
-            // Likewise, but the buffer's memory went back: the file has the header.
+        } else if (Page* gone = pw.spilled.find(pgno)) {
             const Page* written = p->env->mapPage(*p->region, pgno);
             const unsigned n = isOverflow(written) ? ovPages(written) : 1u;
             if (n == 1 && gone != TxnImpl::releasedBuffer())
-                p->spillPool.push_back(gone);
-            p->spilled.erase(pgno);
+                pw.spillPool.push_back(gone);
+            pw.spilled.erase(pgno);
             for (unsigned k = 0; k < n; ++k)
-                p->loose.push_back(pgno + k);
+                pw.loose.push_back(pgno + k);
             while (i + 1 < retired.size() && retired[i + 1] > pgno && retired[i + 1] < pgno + n)
                 ++i;
         } else {
-            p->retiredLocal.push_back(pgno);
+            pw.retiredLocal.push_back(pgno);
         }
     }
-    p->loose.insert(p->loose.end(), t->loose.begin(), t->loose.end());
-    p->pending.insert(p->pending.end(), t->pending.begin(), t->pending.end());
-    p->prefixFormat = p->prefixFormat || t->prefixFormat;
-    // The child's writes become the parent's; an aborted child's never do.
-    if (p->occTrack) {
-        p->occUnknown = p->occUnknown || t->occUnknown;
-        if (!p->occUnknown)
-            p->occWritten.insert(p->occWritten.end(), t->occWritten.begin(), t->occWritten.end());
+    pw.loose.insert(pw.loose.end(), tw.loose.begin(), tw.loose.end());
+    pw.pending.insert(pw.pending.end(), tw.pending.begin(), tw.pending.end());
+    pw.prefixFormat = pw.prefixFormat || tw.prefixFormat;
+    if (pw.occTrack) {
+        pw.occUnknown = pw.occUnknown || tw.occUnknown;
+        if (!pw.occUnknown)
+            pw.occWritten.insert(pw.occWritten.end(), tw.occWritten.begin(), tw.occWritten.end());
     }
 
     p->lastPgno = t->lastPgno;
     p->namedDbs = t->namedDbs;
-    // Fold the child's view of every sub-database back into the parent, but
-    // keep the parent's own "needs writing back" bits: it may have dirtied a
-    // tree before the child ever opened it.
     p->resizeDbs(t->dbs.size());
     for (std::size_t i = 0; i < t->dbs.size(); ++i) {
         const std::uint8_t wasDirty = p->dbs[i].dirty;
         p->dbs[i] = t->dbs[i];
         p->dbs[i].dirty |= wasDirty;
     }
+    pw.clearEdges();
     ++p->root()->seq;
 }
 
@@ -1386,33 +1301,30 @@ void finishWriter(TxnImpl* t)
 void abortNested(TxnImpl* t)
 {
     TxnImpl* p = t->parent;
-    p->root()->meta.roots = t->savedRoots;
+    WriterState& tw = *t->w;
+    WriterState& pw = *p->w;
+    p->root()->meta.roots = tw.savedRoots;
 
-    // Hand the buffers up rather than releasing them: a cursor belonging to the
-    // parent may still hold a pointer into one until it next re-anchors. They
-    // stay counted in dirtyBytes, so the parent recycles them as its own.
-    p->owned.insert(p->owned.end(), t->owned.begin(), t->owned.end());
-    t->owned.clear();
-    t->dirty.forEach([&](PageNo pgno, Page* buf) {
+    pw.owned.insert(pw.owned.end(), tw.owned.begin(), tw.owned.end());
+    tw.owned.clear();
+    tw.dirty.forEach([&](PageNo pgno, Page* buf) {
         const unsigned n = isOverflow(buf) ? ovPages(buf) : 1u;
         p->recycle(buf, n);
         for (unsigned k = 0; k < n; ++k)
-            p->loose.push_back(pgno + k);
+            pw.loose.push_back(pgno + k);
     });
-    p->pool.insert(p->pool.end(), t->pool.begin(), t->pool.end());
-    p->runPool.insert(p->runPool.end(), t->runPool.begin(), t->runPool.end());
-    p->spillPool.insert(p->spillPool.end(), t->spillPool.begin(), t->spillPool.end());
-    // Spilled ones too; their bytes in the file are as dead as a buffer's.
-    t->spilled.forEach([&](PageNo pgno, Page*) {
+    pw.pool.insert(pw.pool.end(), tw.pool.begin(), tw.pool.end());
+    pw.runPool.insert(pw.runPool.end(), tw.runPool.begin(), tw.runPool.end());
+    pw.spillPool.insert(pw.spillPool.end(), tw.spillPool.begin(), tw.spillPool.end());
+    tw.spilled.forEach([&](PageNo pgno, Page*) {
         const Page* written = t->env->mapPage(*t->region, pgno);
         const unsigned n = isOverflow(written) ? ovPages(written) : 1u;
         for (unsigned k = 0; k < n; ++k)
-            p->loose.push_back(pgno + k);
+            pw.loose.push_back(pgno + k);
     });
-    p->spilledBytes += t->spilledBytes;
-    t->spilledBytes = 0;
-    p->loose.insert(p->loose.end(), t->loose.begin(), t->loose.end());
-    // Never rewind the frontier: pages handed back above may sit beyond it.
+    pw.spilledBytes += tw.spilledBytes;
+    tw.spilledBytes = 0;
+    pw.loose.insert(pw.loose.end(), tw.loose.begin(), tw.loose.end());
     p->lastPgno = std::max(p->lastPgno, t->lastPgno);
 
     ++p->root()->seq;
@@ -1437,32 +1349,21 @@ void txnCommit(TxnImpl* t, TxnId* awaitLater)
         finish(t);
         return;
     }
-    // A sync that failed after this writer began has poisoned the store: its in-memory meta
-    // names pages the kernel may have dropped, and must not be written.
     if (e->failed.load()) {
         finishWriter(t);
         throw Error(ErrorCode::BadTransaction, "commit failed; close and reopen the environment");
     }
 
-    // Anything that throws part-way through leaves the store on its previous
-    // meta page -- nothing is published until writeMeta succeeds -- but the
-    // writer slot still has to be handed back.
-    //
-    // Any failure before the first page is written (MapFull, or an IoError
-    // such as ENOSPC from growing the file) is a plain refusal rather than a
-    // fault: no page a snapshot names has been touched, so the store stays
-    // usable and only this transaction is lost. Everything after that point
-    // poisons the handle (see Env::writeTxn).
+    WriterState& ws = *t->w;
     bool untouched = true;
-    TxnId pending = 0;  // a pipelined commit whose meta still waits for its flush
-    if (t->occTrack && !t->occUnknown) {
-        // Sorted now, so publish() can hand it to the log under the lock as is.
-        std::sort(t->occWritten.begin(), t->occWritten.end());
-        t->occWritten.erase(std::unique(t->occWritten.begin(), t->occWritten.end()),
-                            t->occWritten.end());
+    TxnId pending = 0;
+    if (ws.occTrack && !ws.occUnknown) {
+        std::sort(ws.occWritten.begin(), ws.occWritten.end());
+        ws.occWritten.erase(std::unique(ws.occWritten.begin(), ws.occWritten.end()),
+                            ws.occWritten.end());
     }
     try {
-        e->commitOverBudget = e->spill || t->maintenance;
+        e->commitOverBudget = e->spill || ws.maintenance;
         flushNamedTrees(t);
         updateFreelist(t);
         e->commitOverBudget = false;
@@ -1473,11 +1374,8 @@ void txnCommit(TxnImpl* t, TxnId* awaitLater)
         untouched = false;
         writePages(t);
         pending = writeMeta(t);
-        // Reads the bytes back out of the mapping writePages() just wrote
-        // through, so a segment carries what the store holds rather than what
-        // the dirty buffers held. Cannot fail the commit: see ShipWriter.
         if (e->ship)
-            e->ship->capture(e->writerMeta, t->flushRuns, t->region->m.base);
+            e->ship->capture(e->writerMeta, ws.flushRuns, t->region->m.base);
     } catch (...) {
         e->commitOverBudget = false;
         if (!untouched)
@@ -1622,31 +1520,30 @@ void absorbFreeList(TxnImpl* t)
 
 PageNo shrinkLimit(const TxnImpl* t, std::uint64_t slack)
 {
-    // Live pages from T up must fit the free pages below T, with `slack`
-    // over. The free pages from T up count on both sides, so what remains is
-    // T >= lastPgno + 1 + slack - free: the file shrinks to its live pages
-    // and the slack.
-    const std::uint64_t free = t->reclaim.size() - t->reclaimPos;
+    const WriterState& ws = *t->w;
+    const std::uint64_t free = ws.reclaim.size() - ws.reclaimPos;
     const std::uint64_t end = std::uint64_t(t->lastPgno) + 1 + slack;
     return end > free + 2 ? PageNo(end - free) : PageNo(2);
 }
 
 std::size_t freeBelow(const TxnImpl* t, PageNo limit)
 {
-    const auto begin = t->reclaim.begin() + std::ptrdiff_t(t->reclaimPos);
-    return std::size_t(std::lower_bound(begin, t->reclaim.end(), limit) - begin);
+    const WriterState& ws = *t->w;
+    const auto begin = ws.reclaim.begin() + std::ptrdiff_t(ws.reclaimPos);
+    return std::size_t(std::lower_bound(begin, ws.reclaim.end(), limit) - begin);
 }
 
 PageNo allocBelow(TxnImpl* t, unsigned count, PageNo limit)
 {
-    auto& rc = t->reclaim;
-    if (t->noSpend)
+    WriterState& ws = *t->w;
+    auto& rc = ws.reclaim;
+    if (ws.noSpend)
         return kInvalidPage;
-    for (std::size_t i = t->reclaimPos; i + count <= rc.size() && rc[i] + count - 1 < limit; ++i) {
+    for (std::size_t i = ws.reclaimPos; i + count <= rc.size() && rc[i] + count - 1 < limit; ++i) {
         if (rc[i] + count - 1 == rc[i + count - 1]) {
             const PageNo p = rc[i];
-            if (i == t->reclaimPos && count == 1)
-                ++t->reclaimPos;
+            if (i == ws.reclaimPos && count == 1)
+                ++ws.reclaimPos;
             else
                 rc.erase(rc.begin() + std::ptrdiff_t(i), rc.begin() + std::ptrdiff_t(i + count));
             if (t->env->deferredMeta())
@@ -1659,16 +1556,16 @@ PageNo allocBelow(TxnImpl* t, unsigned count, PageNo limit)
 
 std::uint64_t cutFreeTail(TxnImpl* t)
 {
-    auto& rc = t->reclaim;
+    WriterState& ws = *t->w;
+    auto& rc = ws.reclaim;
     std::size_t k = 0;
-    while (k < rc.size() - t->reclaimPos && rc[rc.size() - 1 - k] == t->lastPgno - k &&
+    while (k < rc.size() - ws.reclaimPos && rc[rc.size() - 1 - k] == t->lastPgno - k &&
            t->lastPgno - k > 1)
         ++k;
     if (!k)
         return 0;
     rc.resize(rc.size() - k);
     t->lastPgno -= k;
-    // Nothing names them now; whatever takes their numbers again is new.
     t->env->validation.invalidate(t->lastPgno + 1, unsigned(k));
     return k;
 }
@@ -1677,121 +1574,114 @@ std::uint64_t cutFreeTail(TxnImpl* t)
 
 void TxnImpl::spill(std::uint64_t room)
 {
-    // Half the budget, or less where the write to come needs more: a value
-    // near the budget's size still finds room once enough has gone out.
     const std::uint64_t limit = env->dirtyLimit;
     const std::uint64_t target = room < limit ? std::min(limit / 2, limit - room) : 0;
     const std::size_t ps = env->pageSize;
-    // Coldest first, from this transaction and its ancestors alike: a page
-    // that has not been touched for a while is the least likely to be soon,
-    // so the least likely to be read back. Branch pages stay: nearly every
-    // write descends through them, and they are a small share of any tree.
-    // Recycled buffers first: no page uses them, so they need no write.
-    // With pages smaller than a system page (spillReleases), every such buffer
-    // goes back to the pool (spillGone), which gives its memory back once the
-    // other buffers in the same system pages are free too.
     const bool release = env->spillReleases;
-    if (release) {
-        if (!root()->holdsBuffers) {
-            env->buffers.hold();
-            root()->holdsBuffers = true;
-        }
-        std::size_t idleBuffers = 0;
-        for (TxnImpl* a = this; a; a = a->parent)
-            idleBuffers += a->pool.size() + a->runPool.size();
-        spillGone.reserve(idleBuffers);  // the loop below then cannot throw
+    Arena::Scope scratchScope(env->writeScratch);
+    std::size_t maxGone = 0;
+    std::size_t dirtyCount = 0;
+    if (release && !root()->w->holdsBuffers) {
+        env->buffers.hold();
+        root()->w->holdsBuffers = true;
     }
-    // On every way out, a throwing write included (those buffers are no longer
-    // counted in dirtyBytes): what spillGone gathered leaves `owned` (this
-    // transaction's or an ancestor's) and goes back to the pool.
+    for (TxnImpl* a = this; a; a = a->parent) {
+        maxGone += a->w->pool.size() + a->w->runPool.size();
+        dirtyCount += a->w->dirty.size();
+    }
+    if (release)
+        maxGone += dirtyCount;
+    using GoneItem = std::pair<Page*, unsigned>;
+    GoneItem* goneBuf = release && maxGone ? env->writeScratch.allocArray<GoneItem>(maxGone) : nullptr;
+    std::size_t goneCount = 0;
     struct HandBack
     {
         TxnImpl* t;
+        GoneItem* gone;
+        std::size_t* count;
         ~HandBack()
         {
-            std::vector<std::pair<Page*, unsigned>>& gone = t->spillGone;
-            if (gone.empty())
+            if (!gone || !*count)
                 return;
-            std::sort(gone.begin(), gone.end());
+            std::sort(gone, gone + *count);
             const auto byBuffer = [](const auto& x, const auto& y) { return x.first < y.first; };
             for (TxnImpl* a = t; a; a = a->parent)
-                a->owned.erase(std::remove_if(a->owned.begin(), a->owned.end(),
-                                              [&](const std::pair<Page*, unsigned>& o) {
-                                                  return std::binary_search(gone.begin(), gone.end(), o, byBuffer);
-                                              }),
-                               a->owned.end());
-            t->env->buffers.release(gone.data(), gone.size());
-            gone.clear();
+                a->w->owned.erase(
+                    std::remove_if(a->w->owned.begin(), a->w->owned.end(),
+                                   [&](const GoneItem& o) {
+                                       return std::binary_search(gone, gone + *count, o, byBuffer);
+                                   }),
+                    a->w->owned.end());
+            t->env->buffers.release(gone, *count);
+            *count = 0;
         }
-    } handBack{this};
+    } handBack{this, goneBuf, &goneCount};
     std::uint64_t idle = 0;
     for (TxnImpl* a = this; a; a = a->parent) {
+        WriterState& aw = *a->w;
         const std::size_t one = env->buffers.allocationSize(1);
-        for (Page* buf : a->pool) {
+        for (Page* buf : aw.pool) {
             if (release) {
-                spillGone.emplace_back(buf, 1u);
+                goneBuf[goneCount++] = {buf, 1u};
                 continue;
             }
             os::discardMemory(buf, one);
-            a->spillPool.push_back(buf);
+            aw.spillPool.push_back(buf);
         }
-        idle += a->pool.size() * one;
+        idle += aw.pool.size() * one;
         if (!release)
-            a->spilledBytes += a->pool.size() * one;
-        a->pool.clear();
-        for (const auto& [buf, n] : a->runPool) {
+            aw.spilledBytes += aw.pool.size() * one;
+        aw.pool.clear();
+        for (const auto& [buf, n] : aw.runPool) {
             const std::size_t held = env->buffers.allocationSize(n);
             if (release) {
-                spillGone.emplace_back(buf, n);
+                goneBuf[goneCount++] = {buf, n};
             } else {
                 os::discardMemory(buf, held);
-                a->spilledBytes += held;
+                aw.spilledBytes += held;
             }
             idle += held;
         }
-        a->runPool.clear();
+        aw.runPool.clear();
     }
     env->dirtyBytes.fetch_sub(idle, std::memory_order_relaxed);
-    std::vector<SpillCandidate>& list = spillList;
-    list.clear();
+    SpillCandidate* list =
+        dirtyCount ? env->writeScratch.allocArray<SpillCandidate>(dirtyCount) : nullptr;
+    std::size_t candidates = 0;
     const std::uint32_t now = env->touchClock;
     for (TxnImpl* a = this; a; a = a->parent)
-        a->dirty.forEach([&](PageNo pn, Page* buf) {
+        a->w->dirty.forEach([&](PageNo pn, Page* buf) {
             if (isBranch(buf))
                 return;
             const unsigned n = isOverflow(buf) ? ovPages(buf) : 1u;
             const auto stamp = readLittle<std::uint32_t>(reinterpret_cast<std::byte*>(buf) +
                                                          std::size_t(n) * ps - kPageChecksumBytes);
-            list.push_back({now - stamp, pn, buf, a});  // modular: the clock may wrap
+            list[candidates++] = {now - stamp, pn, buf, a};
         });
-    // Only as many as the target needs, then in file order, which the file
-    // system writes best.
     std::uint64_t over = env->dirtyBytes.load(std::memory_order_relaxed);
     over = over > target ? over - target : 0;
-    std::sort(list.begin(), list.end(), [](const SpillCandidate& x, const SpillCandidate& y) {
-        return x.age > y.age || (x.age == y.age && x.pgno < y.pgno);
-    });
-    const std::size_t candidates = list.size();
+    if (candidates)
+        std::sort(list, list + candidates, [](const SpillCandidate& x, const SpillCandidate& y) {
+            return x.age > y.age || (x.age == y.age && x.pgno < y.pgno);
+        });
     std::size_t take = 0;
-    for (std::uint64_t freed = 0; take < list.size() && freed < over; ++take)
+    for (std::uint64_t freed = 0; take < candidates && freed < over; ++take)
         freed +=
             env->buffers.allocationSize(isOverflow(list[take].buf) ? ovPages(list[take].buf) : 1u);
-    list.resize(take);
-    if (release)
-        spillGone.reserve(spillGone.size() + take);
-    std::sort(list.begin(), list.end(),
-              [](const SpillCandidate& x, const SpillCandidate& y) { return x.pgno < y.pgno; });
+    if (take)
+        std::sort(list, list + take,
+                  [](const SpillCandidate& x, const SpillCandidate& y) { return x.pgno < y.pgno; });
     std::uint64_t pages = 0;
-    for (const SpillCandidate& s : list) {
+    for (std::size_t idx = 0; idx < take; ++idx) {
+        const SpillCandidate& s = list[idx];
         TxnImpl* a = s.owner;
+        WriterState& aw = *a->w;
         Page* buf = s.buf;
         const PageNo p = s.pgno;
         std::byte* base = a->region->m.base;
         const unsigned n = sealForFile(buf, ps);
         const std::size_t bytes = std::size_t(n) * ps;
         env->validation.invalidate(p, n);
-        // Where it will commit: a page number no snapshot, durable or
-        // visible, refers to, so the write is as safe now as at commit.
         if (kWriteThroughMapping) {
             std::memcpy(base + p * ps, buf, bytes);
             os::recordMappedWrite(env->fd, p * std::uint64_t(ps), base + p * ps, bytes);
@@ -1799,45 +1689,39 @@ void TxnImpl::spill(std::uint64_t room)
             os::writeAt(env->fd, p * std::uint64_t(ps), buf, bytes);
         }
         const std::size_t held = env->buffers.allocationSize(n);
-        a->dirty.erase(p);
+        aw.dirty.erase(p);
         if (release) {
-            a->spilled.set(p, releasedBuffer());
-            spillGone.emplace_back(buf, n);  // reserved: cannot throw
+            aw.spilled.set(p, releasedBuffer());
+            goneBuf[goneCount++] = {buf, n};
         } else {
             os::discardMemory(buf, held);
-            a->spilled.set(p, buf);
-            a->spilledBytes += held;
+            aw.spilled.set(p, buf);
+            aw.spilledBytes += held;
         }
         env->dirtyBytes.fetch_sub(held, std::memory_order_relaxed);
         pages += n;
     }
-    list.clear();
     env->spilledPages.fetch_add(pages, std::memory_order_relaxed);
-    // Everything it could write is written: the next spill would find only
-    // what writes make dirty from here on.
     env->spillExhausted =
         take == candidates && env->dirtyBytes.load(std::memory_order_relaxed) > target;
-    // Cursors re-anchor rather than read a page they saw in a buffer.
     ++root()->seq;
 }
 
 Page* TxnImpl::unspill(PageNo p)
 {
-    Page* buf = spilled.find(p);
+    WriterState& ws = *w;
+    Page* buf = ws.spilled.find(p);
     if (!buf)
         return nullptr;
-    // Checked like any page read back from the file.
     const Page* written = getPage(p, true, PageKind::Either);
     const unsigned n = isOverflow(written) ? ovPages(written) : 1u;
     const std::size_t held = env->buffers.allocationSize(n);
     chargeDirty(env, held);
     const bool released = buf == releasedBuffer();
     if (released) {
-        // Its buffer went back to the pool at the spill: take one again,
-        // counted in dirtyBytes from when it is in `owned`.
         buf = env->buffers.acquire(n);
         try {
-            owned.emplace_back(buf, n);
+            ws.owned.emplace_back(buf, n);
         } catch (...) {
             env->buffers.release(buf, n);
             throw;
@@ -1845,10 +1729,10 @@ Page* TxnImpl::unspill(PageNo p)
         env->dirtyBytes.fetch_add(held, std::memory_order_relaxed);
     }
     std::memcpy(buf, written, std::size_t(n) * env->pageSize);
-    spilled.erase(p);
-    dirty.set(p, buf);
+    ws.spilled.erase(p);
+    ws.dirty.set(p, buf);
     if (!released) {
-        spilledBytes -= held;
+        ws.spilledBytes -= held;
         env->dirtyBytes.fetch_add(held, std::memory_order_relaxed);
     }
     env->unspilledPages.fetch_add(n, std::memory_order_relaxed);

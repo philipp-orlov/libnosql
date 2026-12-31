@@ -107,6 +107,7 @@ struct MappedRegion
 };
 
 struct TxnImpl;
+struct WriterState;
 
 /// A transaction's private view of one sub-database.
 struct DbSlot
@@ -115,19 +116,6 @@ struct DbSlot
     std::string name;
     std::uint8_t dirty = 0;   ///< the root record needs writing back at commit
     std::uint8_t loaded = 0;  ///< materialised in this transaction
-    /// The last put landed past the last key of the tree: the next search tries the right edge first (one compare a
-    /// level, each checked against the page; a hint, never trusted, and not stored).
-    std::uint8_t edgeHint = 0;
-    /// The pages down the right edge, as the last put at the end found them, all dirty pages of `edgeOwner`. Good
-    /// while that transaction's dirty table has the count `edgeEpoch`: no page of it was made, copied, freed or
-    /// moved since, so no page of the path changed its place in the tree. A put past the last key then starts at the
-    /// leaf. Trees deeper than kEdgeLevels search as before.
-    static constexpr unsigned kEdgeLevels = 6;
-    Page* edgePath[kEdgeLevels] = {};
-    const TxnImpl* edgeOwner = nullptr;
-    std::uint64_t edgeEpoch = 0;
-    PageNo edgeRoot = 0;
-    std::uint8_t edgeDepth = 0;  ///< levels in edgePath; 0: none
     /// Descents left that search by halves before the next guess, and whether that guess is a trial on a tree whose
     /// guesses went wrong (b_tree.cpp, guessWanted).
     std::uint8_t guessSkip = 0;
@@ -457,13 +445,20 @@ struct EnvImpl
     void occPinAcquire(TxnId id);           // caller holds mtx
     void occPinRelease(TxnId id) noexcept;  // caller holds mtx
 
+    /// Recycled writer states (guarded by writeMtx): slot 0 is the root writer
+    /// (retains up to 2 MiB), slot 1 a nested writer (retains up to 256 KiB).
+    /// Because only one writer runs at a time, this bounds retained writer
+    /// scratch to ~2.25 MiB instead of 8 x 2 MiB across txnPool.
+    std::vector<std::unique_ptr<WriterState>> writerPool;
+    static constexpr std::size_t kWriterPoolCap = 2;
+    std::unique_ptr<WriterState> acquireWriterState();  // caller holds writeMtx
+    void releaseWriterState(std::unique_ptr<WriterState> ws, bool nested) noexcept;
+
     /// Transaction objects held for reuse. Beginning a transaction otherwise
     /// means a dozen small allocations for its containers; recycling the whole
     /// object keeps those capacities and makes a steady-state transaction
     /// allocation-free. An entry is reusable exactly when the pool holds the
     /// only reference to it. Declared after `buffers` so it is destroyed first.
-    /// Each pooled object may keep up to TxnImpl::kRetainedScratchBytes of
-    /// container capacity, so the cap bounds that retention at 16 MiB.
     std::vector<std::shared_ptr<TxnImpl>> txnPool;
     static constexpr std::size_t kTxnPoolCap = 8;
     std::shared_ptr<TxnImpl> acquireTxn();        // caller must not hold mtx
@@ -526,39 +521,36 @@ inline EnvImpl& openEnv(const std::shared_ptr<EnvImpl>& impl)
     return *impl;
 }
 
-/// One transaction. Read transactions own nothing but a snapshot; write
-/// transactions own a dirty-page set that is folded into the file at commit.
-struct TxnImpl
+/// Writer-only state, detached from TxnImpl so read transactions (including
+/// all 64 lock-free reader slots) stay bare and small.
+struct WriterState
 {
-    /// Raw on purpose: every public handle that can reach a transaction also
-    /// holds a reference to the environment, so this can never dangle, and
-    /// keeping it raw avoids a reference cycle with the transaction pool.
-    EnvImpl* env = nullptr;
-    TxnImpl* parent = nullptr;
-    TxnImpl* child = nullptr;
+    using GcKey = std::pair<TxnId, std::uint64_t>;
+    static constexpr std::size_t kRetainedScratchBytes = 2u << 20;
+    static constexpr std::size_t kNestedRetainedScratchBytes = 256u << 10;
+    static constexpr std::size_t kOccTrackLimit = 1u << 20;
+    static constexpr unsigned kCheckedHere = 8;
+
+    /// Cached right-edge path for ascending puts on one sub-database.
+    /// Purely a hint, never trusted, and cleared whenever a child commits.
+    struct EdgeSlot
+    {
+        static constexpr unsigned kLevels = 6;
+        Page* path[kLevels] = {};
+        std::uint64_t epoch = 0;
+        PageNo root = 0;
+        unsigned dbi = ~0u;
+        std::uint8_t depth = 0;
+        std::uint8_t hint = 0;
+    };
+
     /// Nested only: the root's named-tree slots when this transaction began; an abort
     /// puts them back (treeDelSubdb clears a slot in the root's meta).
     std::array<RootSlot, 6> savedRoots{};
-    bool readOnly = false;
-    bool finished = false;
-    /// A read transaction registered in EnvImpl::readerSlots rather than under `mtx`.
-    int readerSlot = -1;
-    /// A tree change threw part-way; the transaction can only be aborted.
-    bool broken = false;
-
-    TxnId txnid = 0;
-    /// A free-list chunk: the transaction that retired its pages, and its
-    /// number within that transaction's entries.
-    using GcKey = std::pair<TxnId, std::uint64_t>;
-    std::shared_ptr<MappedRegion> region;
     /// Root write transaction only: mappings this transaction tree moved off
     /// after a growth that had to remap. Slices and page pointers taken
     /// before the growth still address them, so they live until it ends.
     std::vector<std::shared_ptr<MappedRegion>> seen;
-    Meta meta{};  ///< snapshot for readers; the target meta for writers
-    PageNo lastPgno = 0;
-    std::uint64_t namedDbs = 0;
-    static constexpr std::size_t kRetainedScratchBytes = 2u << 20;
 
     /// Pages this transaction copied or created, by page number. Buffers are
     /// owned; freed ones go back to `pool` rather than to the allocator, so a
@@ -569,15 +561,6 @@ struct TxnImpl
     /// the same size class. Counted in dirtyBytes like `pool`, until a spill
     /// hands both back (spill()).
     std::vector<std::pair<Page*, unsigned>> runPool;
-    /// A buffer of this transaction's that no page uses any more, kept for
-    /// the next allocation of its size.
-    void recycle(Page* buf, unsigned npages)
-    {
-        if (npages == 1)
-            pool.push_back(buf);
-        else
-            runPool.emplace_back(buf, npages);
-    }
     /// Every buffer this transaction allocated, with its Page count (needed to
     /// free/return it correctly since a page's own header is not trusted once
     /// it is idle). Buffers return to the environment's bounded recycler when
@@ -588,34 +571,17 @@ struct TxnImpl
     /// but its address stays in `owned`, so a stale pointer still lands on
     /// mapped memory; touching the page again brings it back (unspill).
     /// With EnvImpl::spillReleases the buffer went back to the pool instead,
-    /// and the entry holds releasedBuffer().
+    /// and the entry holds TxnImpl::releasedBuffer().
     PageTable spilled;
     std::vector<Page*> spillPool;    ///< spilled single-page buffers whose page was freed
     std::uint64_t spilledBytes = 0;  ///< of `owned`, not counted in dirtyBytes
-    /// spill() scratch under EnvImpl::spillReleases: the buffers it hands back to the pool.
-    std::vector<std::pair<Page*, unsigned>> spillGone;
     /// The root transaction holds env->buffers (BufferPool::hold) since its first spill that handed buffers back.
     bool holdsBuffers = false;
-    /// The value `spilled` holds for a page whose buffer went back to the pool. Never read through.
-    static Page* releasedBuffer() noexcept
-    {
-        static std::max_align_t mark;
-        return reinterpret_cast<Page*>(&mark);
-    }
-    struct SpillCandidate
-    {
-        std::uint32_t age;  ///< touches since this buffer's last
-        PageNo pgno;
-        Page* buf;
-        TxnImpl* owner;  ///< this transaction or an ancestor
-    };
-    std::vector<SpillCandidate> spillList;  ///< spill() scratch
 
-    /// Commit-path scratch, kept on the transaction so a commit allocates
-    /// nothing it has not already allocated once.
-    std::vector<std::pair<PageNo, Page*>> flushList;
+    /// Commit-path scratch, kept here so a commit allocates nothing it has not
+    /// already allocated once. (Transient flushList/flushSpans/spillList/spillGone
+    /// live on EnvImpl::writeScratch.)
     std::vector<std::pair<PageNo, PageNo>> flushRuns;
-    std::vector<os::Span> flushSpans;
     /// Sealed commits: what writePages() wrote, for the meta page's manifest, and
     /// whether it all fits there.
     std::vector<ManifestEntry> manifest;
@@ -624,12 +590,6 @@ struct TxnImpl
     std::vector<PageNo> loose;         ///< ours, freed, immediately reusable
     std::vector<PageNo> retiredLocal;  ///< an ancestor's dirty page we replaced
     std::vector<PageNo> pending;       ///< committed-snapshot pages we retired
-
-    /// Per-sub-database state, indexed by handle. One vector instead of three
-    /// keeps a transaction's set-up to a single allocation and the three fields
-    /// on the same cache line.
-    std::vector<DbSlot> dbs;
-    std::vector<std::string> spareNames;  ///< see resizeDbs
 
     /// Free-list update scratch, kept here so a commit reuses its capacity.
     std::vector<GcKey> gcKeys;
@@ -668,32 +628,87 @@ struct TxnImpl
     /// exempt chunk (EnvImpl::inlineExemptTxn), and ours will be one for the next.
     bool inlineExempt = false;
     bool inlineOursExempt = false;
-    /// Set while the commit rewrites the GC tree. It stops the allocator
-    /// absorbing *new* GC entries (which would need deleting after the delete
-    /// pass has already run), but pages already absorbed stay spendable -- if
-    /// they did not, every commit would have to extend the file for its own
-    /// bookkeeping and the free list would grow for ever.
     bool noAbsorb = false;
-    /// Set for the final free-list write, which must describe a set that can no
-    /// longer change under it.
     bool noSpend = false;
 
-    /// Keys this write transaction wrote, for validating optimistic ones
-    /// (occ_log.hpp). Kept only while optimistic transactions exist, which
-    /// beginWriter samples; without that, or after a clear or a drop, the
-    /// commit is recorded as having written keys nobody can name.
+    /// Keys this write transaction wrote, for validating optimistic ones.
     bool occTrack = false;
     bool occUnknown = false;
     std::vector<std::uint64_t> occWritten;
-    unsigned occLastDbi = ~0u;  // sub-database whose occDbKey was recorded last
-    static constexpr std::size_t kOccTrackLimit = 1u << 20;
+    unsigned occLastDbi = ~0u;
 
-    /// It created a PrefixKeys sub-database: the commit raises the store to the
-    /// format version that reads P_PREFIX leaves.
     bool prefixFormat = false;
-    /// One of Env::shrink()'s: nothing in it is the caller's to reduce, so
-    /// its commit may pass the dirty budget with spilling off too.
     bool maintenance = false;
+
+    mutable PageNo checkedHere[kCheckedHere] = {};
+    mutable unsigned checkedAt = 0;
+
+    std::array<EdgeSlot, 8> edges{};
+
+    EdgeSlot& edgeFor(unsigned dbi) noexcept
+    {
+        EdgeSlot& es = edges[dbi & 7];
+        if (es.dbi != dbi) {
+            es = EdgeSlot{};
+            es.dbi = dbi;
+        }
+        return es;
+    }
+    const EdgeSlot* findEdge(unsigned dbi) const noexcept
+    {
+        const EdgeSlot& es = edges[dbi & 7];
+        return es.dbi == dbi ? &es : nullptr;
+    }
+    void clearEdges() noexcept
+    {
+        for (EdgeSlot& e : edges)
+            e = EdgeSlot{};
+    }
+
+    void releaseScratch(std::size_t budget) noexcept;
+    void reset() noexcept;
+};
+
+/// One transaction. Read transactions own nothing but a snapshot; write
+/// transactions attach a pooled WriterState holding their dirty-page set.
+struct TxnImpl
+{
+    /// Raw on purpose: every public handle that can reach a transaction also
+    /// holds a reference to the environment, so this can never dangle, and
+    /// keeping it raw avoids a reference cycle with the transaction pool.
+    EnvImpl* env = nullptr;
+    TxnImpl* parent = nullptr;
+    TxnImpl* child = nullptr;
+    bool readOnly = false;
+    bool finished = false;
+    /// A read transaction registered in EnvImpl::readerSlots rather than under `mtx`.
+    int readerSlot = -1;
+    /// A tree change threw part-way; the transaction can only be aborted.
+    bool broken = false;
+
+    TxnId txnid = 0;
+    using GcKey = WriterState::GcKey;
+    std::shared_ptr<MappedRegion> region;
+    Meta meta{};  ///< snapshot for readers; the target meta for writers
+    PageNo lastPgno = 0;
+    std::uint64_t namedDbs = 0;
+    static constexpr std::size_t kRetainedScratchBytes = WriterState::kRetainedScratchBytes;
+    static constexpr std::size_t kOccTrackLimit = WriterState::kOccTrackLimit;
+
+    /// Writer-only state; null on read transactions.
+    std::unique_ptr<WriterState> w;
+
+    /// Lazily materialises `w` for standalone unit-test TxnImpl instances.
+    WriterState& writer()
+    {
+        if (!w)
+            w = std::make_unique<WriterState>();
+        return *w;
+    }
+
+    /// Per-sub-database state, indexed by handle.
+    std::vector<DbSlot> dbs;
+    std::vector<std::string> spareNames;  ///< see resizeDbs
 
     /// Bumped by every structural mutation; cursors use it to detect that they
     /// must re-anchor before touching a page pointer again.
@@ -702,24 +717,33 @@ struct TxnImpl
     ~TxnImpl();
 
     /// Only in an object a reader slot keeps: the store, held from one transaction to the
-    /// next so that beginning one touches no reference count other threads share. The
-    /// transaction's handles share ownership of this object instead (Env::readTxn).
-    /// EnvImpl::dropIdleReaderObjects() breaks the cycle this makes.
+    /// next so that beginning one touches no reference count other threads share.
     std::shared_ptr<EnvImpl> envKeep;
 
-    /// Give back everything heavy once the transaction is over. Handles that
-    /// outlive it keep only a husk, enough to report ErrorCode::BadTransaction.
-    /// Container capacities survive, ready for the next user of this object.
+    void recycle(Page* buf, unsigned npages)
+    {
+        if (npages == 1)
+            w->pool.push_back(buf);
+        else
+            w->runPool.emplace_back(buf, npages);
+    }
+    static Page* releasedBuffer() noexcept
+    {
+        static std::max_align_t mark;
+        return reinterpret_cast<Page*>(&mark);
+    }
+    struct SpillCandidate
+    {
+        std::uint32_t age;  ///< touches since this buffer's last
+        PageNo pgno;
+        Page* buf;
+        TxnImpl* owner;  ///< this transaction or an ancestor
+    };
+
     void releaseResources();
-    /// Prepare a recycled object for a new transaction.
     void reset();
-    /// Point the transaction at a committed snapshot: its meta, mapping and
-    /// the three reserved trees (free list, main, catalog).
     void loadSnapshot(const Meta& snapshot, std::shared_ptr<MappedRegion> mapping, std::uint64_t word = 0);
-    /// The publication (EnvImpl::Published::word) `meta` was last loaded from by a reader slot; 0: none.
     std::uint64_t snapshotWord = 0;
-    /// reset() for an object a reader slot keeps: it was a read transaction and becomes the next one, so
-    /// nothing a write transaction uses needs a look.
     void resetReader();
 
     Arena& scratch() const noexcept { return env->writeScratch; }
@@ -733,9 +757,6 @@ struct TxnImpl
     }
     std::size_t pageSize() const noexcept { return env->pageSize; }
 
-    /// What a getPage() caller follows the page number to: a branch or leaf,
-    /// or the first page of an overflow run. A page of the other kind is
-    /// damage, however good its checksum.
     enum class PageKind
     {
         Tree,
@@ -745,30 +766,22 @@ struct TxnImpl
 
     Page* getPage(PageNo p, bool forceValidation = false, PageKind kind = PageKind::Tree) const
     {
-        if (Page* d = dirty.find(p))
-            return d;
-        for (const TxnImpl* a = parent; a; a = a->parent)
-            if (Page* d = a->dirty.find(p))
+        if (w) {
+            if (Page* d = w->dirty.find(p))
                 return d;
-        // One comparison guards every descent against a garbage child pointer
-        // turning into a wild read; it costs far less than the lookup above.
+            for (const TxnImpl* a = parent; a; a = a->parent)
+                if (Page* d = a->w->dirty.find(p))
+                    return d;
+        }
         if (p > lastPgno || p < 2)
             throw Error(ErrorCode::Corrupted, "page number out of range");
         Page* page = env->mapPage(*region, p);
-        // The kind every time, the cached check or not: a page checked as one
-        // kind may be reached as the other through a damaged pointer.
         const bool overflow = isOverflow(page);
         if ((kind == PageKind::Tree && overflow) || (kind == PageKind::Overflow && !overflow))
             throw Error(ErrorCode::Corrupted, "page is not of the kind that points to it");
-        // Readers may trust a check this process already made since the page
-        // was last written. A writer re-verifies, so damage can never be
-        // sealed under a fresh checksum; with Options::writerUsesReadCache()
-        // it does that where it copies a page forward (verifyBeforeCopy) or
-        // asks for it here, and its descents trust the cache like a reader's.
         if (!forceValidation && (readOnly || env->writerCache) && env->validation.enabled()) {
             if (env->validation.isValidated(p))
                 return page;
-            // Checked once for many reads: every node, not just the header.
             validateFetched(page, p);
             if (!overflow)
                 validateNodes(page, pageSize());
@@ -782,23 +795,17 @@ struct TxnImpl
             noteChecked(p);
         return page;
     }
-    /// The pages this write transaction last verified itself, so copying one
-    /// of them forward does not hash it a second time.
     void noteChecked(PageNo p) const noexcept
     {
-        checkedHere[checkedAt++ % kCheckedHere] = p;
+        w->checkedHere[w->checkedAt++ % WriterState::kCheckedHere] = p;
     }
     bool checkedByThis(PageNo p) const noexcept
     {
-        for (PageNo q : checkedHere)
+        for (PageNo q : w->checkedHere)
             if (q == p)
                 return true;
         return false;
     }
-    static constexpr unsigned kCheckedHere = 8;
-    mutable PageNo checkedHere[kCheckedHere] = {};
-    mutable unsigned checkedAt = 0;
-    /// The first page of the overflow run holding `vsize` value bytes.
     Page* getOverflow(PageNo p, std::uint64_t vsize, bool forceValidation = false) const
     {
         Page* run = getPage(p, forceValidation, PageKind::Overflow);
@@ -814,24 +821,17 @@ struct TxnImpl
         if (!isOverflow(page))
             validateHeader(page, pageSize());
     }
-    bool isOwnDirty(PageNo p) const noexcept { return dirty.find(p) != nullptr; }
-    /// A write transaction's fetch of a page it will act on rather than hand to the
-    /// caller: one whose bytes or run length go into what it writes or frees. Verified
-    /// whatever the cache remembers.
+    bool isOwnDirty(PageNo p) const noexcept { return w && w->dirty.find(p) != nullptr; }
     Page* getPageForWrite(PageNo p, PageKind kind = PageKind::Tree) const
     {
         return getPage(p, true, kind);
     }
-    /// `p`, which is not this transaction's own, is about to be copied forward. A descent
-    /// under Options::writerUsesReadCache() may have trusted a remembered check; the
-    /// bytes are verified now, unless this transaction's own fetch just did. A page an
-    /// ancestor holds dirty has no seal yet.
     void verifyBeforeCopy(const Page* p) const
     {
         if (!env->writerCache || checkedByThis(p->pgno))
             return;
         for (const TxnImpl* a = parent; a; a = a->parent)
-            if (a->dirty.find(p->pgno))
+            if (a->w->dirty.find(p->pgno))
                 return;
         validateFetched(p, p->pgno);
     }
