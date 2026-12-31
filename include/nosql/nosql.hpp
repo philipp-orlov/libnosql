@@ -362,17 +362,14 @@ public:
 
 private:
     friend class Db;
-    Range(class Cursor c, std::optional<std::string> lo, std::optional<std::string> hi,
-          std::optional<std::string> pfx)
-        : cur_(std::move(c)), lo_(std::move(lo)), hi_(std::move(hi)), prefix_(std::move(pfx))
-    {}
+    explicit Range(class Cursor c) noexcept : cur_(std::move(c)) {}
 
     bool rewind();  ///< position on the first entry of the window
     bool step();    ///< advance, staying inside the window
     Entry current() const;
 
     class Cursor cur_;
-    std::optional<std::string> lo_, hi_, prefix_;
+    Entry current_{};
 };
 
 // ----------------------------------------------------------------- txn ----

@@ -263,19 +263,14 @@ int commandDump(const std::string& path, const DumpOptions& opts)
         if (!opts.name.empty() && !t.hasDb(opts.name))
             throw Error(ErrorCode::NotFound, "no such sub-database: " + opts.name);
 
-        // A cursor rather than Db::prefix() so the limit can stop the walk
-        // early without materialising anything.
+        // Db::prefix() honours both byte-order and ReverseKey sub-databases,
+        // and the lazy range stops early when the limit is hit.
         class Db d = t.db(opts.name);
-        Cursor c = d.cursor();
-        const Slice pfx(opts.prefix);
-        bool ok = opts.hasPrefix ? c.seek(pfx) : c.first();
-        for (; ok; ok = c.next()) {
-            if (opts.hasPrefix && !c.key().startsWith(pfx))
-                break;
-            keyWriter.print(c.key());
+        for (auto [k, v] : (opts.hasPrefix ? d.prefix(Slice(opts.prefix)) : d.all())) {
+            keyWriter.print(k);
             if (!opts.keysOnly) {
                 std::fputs(" = ", stdout);
-                valueWriter.print(c.value());
+                valueWriter.print(v);
             }
             std::putchar('\n');
             if (opts.limit && ++shown >= opts.limit)

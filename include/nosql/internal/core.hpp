@@ -974,6 +974,12 @@ struct CursorImpl
     std::vector<std::byte> erasedKey;
     /// The key last read from a P_PREFIX leaf, assembled whole (leafKeyAt).
     std::vector<std::byte> keyBuf;
+    /// Reusable packed bounds for Db::Range (lo, hi, or single copy for prefix).
+    std::vector<std::byte> rangeBuf;
+    std::uint32_t rangeLoLen = 0;
+    std::uint32_t rangeHiLen = 0;
+    std::uint32_t rangePfxLen = 0;
+    std::uint8_t rangeFlags = 0;  ///< bit 0: hasLo, bit 1: hasHi, bit 2: hasPrefix
     /// The leaf whose every node Cursor::next's fast path has checked, so the
     /// rest of a scan through it reads them unchecked. Only that path, which
     /// runs where the page cannot change under the cursor, trusts it.

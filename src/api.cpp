@@ -120,11 +120,24 @@ struct CursorPool
         c->top = -1;
         c->positioned = false;
         c->seqSeen = 0;
-        c->anchor.clear();
         c->allowSubdb = false;
         c->track = false;
         c->hintMisses = 0;
         c->hintSkip = 0;
+        c->pathMisses = 0;
+        c->pathSkip = 0;
+        c->rangeFlags = 0;
+        constexpr std::size_t kMaxCursorBuf = 4096;
+        const auto trimBuf = [](std::vector<std::byte>& b) {
+            b.clear();
+            if (b.capacity() > kMaxCursorBuf)
+                std::vector<std::byte>().swap(b);
+        };
+        trimBuf(c->anchor);
+        trimBuf(c->anchorSpare);
+        trimBuf(c->erasedKey);
+        trimBuf(c->keyBuf);
+        trimBuf(c->rangeBuf);
         if (count < kCap)
             items[count++] = c;
         else
@@ -815,25 +828,72 @@ Cursor Db::cursor() const
     return nosql::Cursor(c);
 }
 
+namespace {
+
+void packRangeBuf(CursorImpl& ci, Slice a, Slice b)
+{
+    const std::size_t need = a.size() + b.size();
+    auto& buf = ci.rangeBuf;
+    if (need > buf.capacity())
+        buf.reserve(std::max(need, buf.capacity() * 2));
+    buf.resize(need);
+    if (!a.empty())
+        std::memcpy(buf.data(), a.data(), a.size());
+    if (!b.empty())
+        std::memcpy(buf.data() + a.size(), b.data(), b.size());
+}
+
+}  // namespace
+
 Db::Range Db::all() const
 {
-    return Range(cursor(), std::nullopt, std::nullopt, std::nullopt);
+    Cursor c = cursor();
+    c.impl_->rangeLoLen = 0;
+    c.impl_->rangeHiLen = 0;
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 0;
+    return Range(std::move(c));
 }
 Db::Range Db::from(Slice lo) const
 {
-    return Range(cursor(), lo.string(), std::nullopt, std::nullopt);
+    Cursor c = cursor();
+    packRangeBuf(*c.impl_, lo, Slice());
+    c.impl_->rangeLoLen = std::uint32_t(lo.size());
+    c.impl_->rangeHiLen = 0;
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 1u;
+    return Range(std::move(c));
 }
 Db::Range Db::upto(Slice hi) const
 {
-    return Range(cursor(), std::nullopt, hi.string(), std::nullopt);
+    Cursor c = cursor();
+    packRangeBuf(*c.impl_, hi, Slice());
+    c.impl_->rangeLoLen = 0;
+    c.impl_->rangeHiLen = std::uint32_t(hi.size());
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 2u;
+    return Range(std::move(c));
 }
 Db::Range Db::between(Slice lo, Slice hi) const
 {
-    return Range(cursor(), lo.string(), hi.string(), std::nullopt);
+    Cursor c = cursor();
+    packRangeBuf(*c.impl_, lo, hi);
+    c.impl_->rangeLoLen = std::uint32_t(lo.size());
+    c.impl_->rangeHiLen = std::uint32_t(hi.size());
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 1u | 2u;
+    return Range(std::move(c));
 }
 Db::Range Db::prefix(Slice p) const
 {
-    return Range(cursor(), p.string(), std::nullopt, p.string());
+    Cursor c = cursor();
+    // Store `p` once: both the seek target and the prefix check share it.
+    packRangeBuf(*c.impl_, p, Slice());
+    c.impl_->rangeLoLen = std::uint32_t(p.size());
+    c.impl_->rangeHiLen = 0;
+    c.impl_->rangePfxLen = std::uint32_t(p.size());
+    c.impl_->rangeFlags = 1u | 4u;
+    return Range(std::move(c));
 }
 
 // --------------------------------------------------------------- cursor ---
@@ -1042,17 +1102,22 @@ bool Cursor::erase()
 namespace {
 
 /// Window test, honouring the sub-database's own key ordering.
-bool inside(CursorImpl& c, const std::optional<std::string>& hi,
-            const std::optional<std::string>& pfx)
+bool rangeInside(CursorImpl& c, Slice k)
 {
-    const Slice k = leafKeyAt(c, c.pg[c.top], c.idx[c.top]);
     // Under ReverseKey the keys that share a prefix in the tree's order, the
     // ones next to each other, are those that end the same.
-    if (pfx && !((c.tree().flags & std::uint32_t(DbFlags::ReverseKey)) ? k.endsWith(Slice(*pfx))
-                                                                       : k.startsWith(Slice(*pfx))))
-        return false;
-    if (hi && c.cmp()(k, Slice(*hi)) >= 0)
-        return false;
+    if (c.rangeFlags & 4u) {
+        const Slice pfx(c.rangeBuf.data(), c.rangePfxLen);
+        if (!((c.tree().flags & std::uint32_t(DbFlags::ReverseKey)) ? k.endsWith(pfx)
+                                                                    : k.startsWith(pfx)))
+            return false;
+    }
+    if (c.rangeFlags & 2u) {
+        const std::size_t off = (c.rangeFlags & 1u) ? c.rangeLoLen : 0;
+        const Slice hi(c.rangeBuf.data() + off, c.rangeHiLen);
+        if (c.cmp()(k, hi) >= 0)
+            return false;
+    }
     return true;
 }
 
@@ -1060,18 +1125,22 @@ bool inside(CursorImpl& c, const std::optional<std::string>& hi,
 
 bool Db::Range::rewind()
 {
-    const bool ok = lo_ ? cur_.seek(Slice(*lo_)) : cur_.first();
-    return ok && inside(*cur_.impl_, hi_, prefix_);
+    CursorImpl& ci = *cur_.impl_;
+    const bool ok = (ci.rangeFlags & 1u)
+                        ? cur_.seek(Slice(ci.rangeBuf.data(), ci.rangeLoLen), current_.key,
+                                    current_.value)
+                        : cur_.first(current_.key, current_.value);
+    return ok && rangeInside(ci, current_.key);
 }
 
 bool Db::Range::step()
 {
-    return cur_.next() && inside(*cur_.impl_, hi_, prefix_);
+    return cur_.next(current_.key, current_.value) && rangeInside(*cur_.impl_, current_.key);
 }
 
 Db::Range::Entry Db::Range::current() const
 {
-    return {cursorKey(*cur_.impl_), cursorValue(*cur_.impl_)};
+    return current_;
 }
 
 // --------------------------------------------------------------- shrink ---
