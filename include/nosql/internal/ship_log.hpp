@@ -45,8 +45,7 @@ private:
     void openSegment(TxnId firstTxnid);
     void closeSegment() noexcept;
     void pruneOld() noexcept;
-    void append(const void* p, std::size_t n);
-    void flushBuffer();
+    void flushSpans(std::uint64_t& spanBytes);
 
     std::filesystem::path dir_;
     std::size_t pageSize_;
@@ -56,7 +55,8 @@ private:
     os::FileHandle indexFd_ = os::kInvalidFile;
     std::uint64_t indexOffset_ = 0;
     std::uint64_t offset_ = 0;
-    std::vector<std::byte> buf_;
+    std::vector<PageRecord> records_;
+    std::vector<os::Span> spans_;
     Checksum64 checksum_;
     std::atomic<std::uint64_t> failures_{0}, captured_{0};
 };

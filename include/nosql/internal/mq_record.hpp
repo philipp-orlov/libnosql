@@ -52,24 +52,38 @@ T mqRead(const std::byte* p)
     return readLittle<T>(p);
 }
 
-inline std::string mqEncode(const MqRecord& r)
+inline std::size_t mqEncodeSize(const MqRecord& r)
 {
     if (r.correlationId.size() > 0xffff)
         throw Error(ErrorCode::InvalidArgument, "correlation id exceeds 65535 bytes");
     if (r.body.size() > 0xffffffffull)
         throw Error(ErrorCode::ValueTooLarge, "message body exceeds 4 GiB");
+    return kMqRecordHdr + r.correlationId.size() + r.body.size();
+}
 
-    std::string out;
-    out.reserve(kMqRecordHdr + r.correlationId.size() + r.body.size());
-    mqAppend(out, r.enqueuedAtNanos);
-    mqAppend(out, r.expiresAtNanos);
-    mqAppend(out, r.deliveryCount);
-    mqAppend(out, std::uint32_t(r.body.size()));
-    mqAppend(out, std::uint16_t(r.correlationId.size()));
-    mqAppend(out, r.flags);
-    mqAppend(out, std::uint8_t(0));
-    out.append(r.correlationId);
-    out.append(r.body.chars(), r.body.size());
+inline void mqEncodeInto(std::byte* dst, const MqRecord& r) noexcept
+{
+    writeLittle<std::uint64_t>(dst, r.enqueuedAtNanos);
+    writeLittle<std::uint64_t>(dst + 8, r.expiresAtNanos);
+    writeLittle<std::uint32_t>(dst + 16, r.deliveryCount);
+    writeLittle<std::uint32_t>(dst + 20, std::uint32_t(r.body.size()));
+    writeLittle<std::uint16_t>(dst + 24, std::uint16_t(r.correlationId.size()));
+    dst[26] = std::byte(r.flags);
+    dst[27] = std::byte(0);
+    std::byte* at = dst + kMqRecordHdr;
+    if (!r.correlationId.empty()) {
+        std::memcpy(at, r.correlationId.data(), r.correlationId.size());
+        at += r.correlationId.size();
+    }
+    if (!r.body.empty())
+        std::memcpy(at, r.body.data(), r.body.size());
+}
+
+inline std::string mqEncode(const MqRecord& r)
+{
+    const std::size_t size = mqEncodeSize(r);
+    std::string out(size, '\0');
+    mqEncodeInto(reinterpret_cast<std::byte*>(out.data()), r);
     return out;
 }
 
@@ -118,15 +132,20 @@ inline std::string mqWrapLease(std::uint64_t expiresAtNanos, std::uint64_t token
     return out;
 }
 
+inline void mqWrapDeadInto(std::byte* dst, std::uint8_t reason, std::uint64_t atNanos,
+                           Slice record) noexcept
+{
+    dst[0] = std::byte(reason);
+    std::memset(dst + 1, 0, 7);
+    writeLittle<std::uint64_t>(dst + 8, atNanos);
+    if (!record.empty())
+        std::memcpy(dst + kMqDeadHdr, record.data(), record.size());
+}
+
 inline std::string mqWrapDead(std::uint8_t reason, std::uint64_t atNanos, Slice record)
 {
-    std::string out;
-    out.reserve(kMqDeadHdr + record.size());
-    mqAppend(out, reason);
-    for (int i = 0; i < 7; ++i)
-        mqAppend(out, std::uint8_t(0));
-    mqAppend(out, atNanos);
-    out.append(record.chars(), record.size());
+    std::string out(kMqDeadHdr + record.size(), '\0');
+    mqWrapDeadInto(reinterpret_cast<std::byte*>(out.data()), reason, atNanos, record);
     return out;
 }
 

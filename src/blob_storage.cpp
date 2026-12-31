@@ -25,6 +25,9 @@ namespace internal {
 struct TarMapping
 {
     os::Mapping m;
+    /// Published size of the live mapping; read atomically outside remapMtx
+    /// while extendMapping() may grow `m` in place under remapMtx.
+    std::atomic<std::size_t> mappedSize{0};
     ~TarMapping() { os::unmap(m); }
 };
 
@@ -246,6 +249,8 @@ struct BlobStorage::Impl
     std::shared_ptr<const TarMapping> map;
     std::mutex remapMtx;
     std::mutex appendMtx;
+    /// Recycled write buffer across Writer batches (touched only while writerActive == true).
+    std::vector<std::byte> spareWriteBuf;
 
     /// Set while a Writer is alive. A Writer queues its members in one
     /// contiguous buffer, so a second one appending to the same archive would
@@ -286,26 +291,49 @@ struct BlobStorage::Impl
     }
 
     /// A mapping that covers at least `need` bytes, or null when the archive
-    /// is empty. Grows by remapping; existing mappings stay alive with their
-    /// readers.
+    /// is empty. On 64-bit hosts reserves 64 GiB of virtual address space and
+    /// extends in place (one VMA); older mappings stay alive with their readers.
     std::shared_ptr<const TarMapping> mapped(std::uint64_t need)
     {
         auto cur = std::atomic_load_explicit(&map, std::memory_order_acquire);
-        if (cur && cur->m.size >= need)
+        if (cur && cur->mappedSize.load(std::memory_order_acquire) >= need)
             return cur;
         if (!need)
             return nullptr;
 
         std::lock_guard<std::mutex> lk(remapMtx);
         cur = std::atomic_load_explicit(&map, std::memory_order_relaxed);
-        if (cur && cur->m.size >= need)
+        if (cur && cur->mappedSize.load(std::memory_order_relaxed) >= need)
             return cur;
 
         const std::uint64_t have = internal::os::fileSize(fd);
         if (have < need)
             throw Error(ErrorCode::Corrupted, "archive is shorter than the index expects");
+        if (cur && cur->m.reserved >= have) {
+            const std::size_t prev = cur->mappedSize.load(std::memory_order_relaxed);
+            auto* mutableMap = const_cast<TarMapping*>(cur.get());
+            if (internal::os::extendMapping(fd, mutableMap->m, std::size_t(have), false)) {
+                if (access != Access::Normal && have > prev)
+                    internal::os::advise(mutableMap->m, prev, std::size_t(have) - prev,
+                                         access == Access::Random ? internal::os::Advice::Random
+                                                                  : internal::os::Advice::Sequential);
+                mutableMap->mappedSize.store(std::size_t(have), std::memory_order_release);
+                return cur;
+            }
+        }
         auto fresh = std::make_shared<TarMapping>();
-        fresh->m = internal::os::mapFile(fd, std::size_t(have), false);
+        if constexpr (sizeof(void*) == 8) {
+            try {
+                fresh->m = internal::os::mapFileReserved(
+                    fd, std::size_t(have), std::max<std::size_t>(std::size_t(have), 64ull << 30),
+                    false);
+            } catch (...) {
+                fresh->m = internal::os::mapFile(fd, std::size_t(have), false);
+            }
+        } else {
+            fresh->m = internal::os::mapFile(fd, std::size_t(have), false);
+        }
+        fresh->mappedSize.store(fresh->m.size, std::memory_order_relaxed);
         if (access != Access::Normal)
             internal::os::advise(fresh->m, 0, fresh->m.size,
                                  access == Access::Random ? internal::os::Advice::Random
@@ -333,7 +361,8 @@ struct BlobStorage::Impl
 
         Blob b;
         b.map_ = mapped(offset + size);
-        if (!b.map_ || offset > b.map_->m.size || size > b.map_->m.size - offset)
+        const std::size_t msize = b.map_ ? b.map_->mappedSize.load(std::memory_order_acquire) : 0;
+        if (!b.map_ || offset > msize || size > msize - offset)
             throw Error(ErrorCode::Corrupted, "archive index record lies outside the archive");
         // An empty member still exists; its anchor is the (non-null) offset.
         b.data_ = b.map_->m.base + offset;
@@ -553,8 +582,10 @@ struct BlobStorage::Writer::State
             flush();
         } catch (...) {
         }
-        if (holdsSlot)
-            impl->writerActive.store(false);
+        if (holdsSlot) {
+            impl->spareWriteBuf = std::move(buf);
+            impl->writerActive.store(false, std::memory_order_release);
+        }
     }
 
     /// Writes whatever is queued, as one write.
@@ -589,11 +620,14 @@ BlobStorage::Writer BlobStorage::beginWrite()
     w.st_ = std::make_unique<Writer::State>();
     w.st_->impl = impl_.get();
     w.st_->claimSlot();  // first: a second Writer on this thread must say Busy, not wait for the slot
+    w.st_->buf = std::move(impl_->spareWriteBuf);
+    w.st_->buf.clear();
+    w.st_->capacity = impl_->writeBuffer;
+    if (w.st_->buf.capacity() < w.st_->capacity)
+        w.st_->buf.reserve(w.st_->capacity);
     w.st_->owned = impl_->env->writeTxn();
     w.st_->txn = &w.st_->owned;
     w.st_->index = impl_->index(w.st_->owned);
-    w.st_->capacity = impl_->writeBuffer;
-    w.st_->buf.reserve(w.st_->capacity);
     return w;
 }
 
@@ -611,10 +645,13 @@ BlobStorage::Writer BlobStorage::beginWrite(Txn& txn)
     w.st_ = std::make_unique<Writer::State>();
     w.st_->impl = impl_.get();
     w.st_->claimSlot();
+    w.st_->buf = std::move(impl_->spareWriteBuf);
+    w.st_->buf.clear();
+    w.st_->capacity = impl_->writeBuffer;
+    if (w.st_->buf.capacity() < w.st_->capacity)
+        w.st_->buf.reserve(w.st_->capacity);
     w.st_->txn = &txn;
     w.st_->index = impl_->index(txn);
-    w.st_->capacity = impl_->writeBuffer;
-    w.st_->buf.reserve(w.st_->capacity);
     return w;
 }
 
@@ -774,18 +811,23 @@ std::size_t BlobStorage::findMany(Txn& txn, const Slice* keys, std::size_t count
 
     // Probe in key order: neighbouring keys share index leaves, so a shuffled
     // batch walks each leaf once instead of revisiting it from the root.
-    std::vector<std::uint32_t> order(count);
-    std::iota(order.begin(), order.end(), 0u);
+    std::uint32_t stackOrder[64];
+    std::vector<std::uint32_t> heapOrder;
+    std::uint32_t* order =
+        count <= 64 ? stackOrder : (heapOrder.resize(count), heapOrder.data());
+    std::iota(order, order + count, 0u);
     if (count > 1)
-        std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+        std::sort(order, order + count, [&](std::uint32_t a, std::uint32_t b) {
             return keys[a].compare(keys[b]) < 0;
         });
 
+    Cursor cur = db.cursor();
+    Slice v;
     std::size_t found = 0;
-    for (const std::uint32_t i : order) {
-        const auto v = db.get(keys[i]);
-        if (v) {
-            out[i] = impl_->blobFrom(*v);
+    for (std::size_t idx = 0; idx < count; ++idx) {
+        const std::uint32_t i = order[idx];
+        if (cur.seekExact(keys[i], v)) {
+            out[i] = impl_->blobFrom(v);
             ++found;
         } else {
             out[i] = Blob();
@@ -834,8 +876,12 @@ void BlobStorage::prefetch(const Blob* blobs, std::size_t count) const
             end = std::max(end, live[i]->offset() + live[i]->size());
             continue;
         }
-        internal::os::advise(map->m, std::size_t(begin), std::size_t(end - begin),
-                             internal::os::Advice::WillNeed);
+        const std::size_t msize = map->mappedSize.load(std::memory_order_acquire);
+        const internal::os::Mapping view{map->m.base, msize, 0};
+        if (begin < msize)
+            internal::os::advise(view, std::size_t(begin),
+                                 std::size_t(std::min<std::uint64_t>(end, msize) - begin),
+                                 internal::os::Advice::WillNeed);
         if (last)
             break;
         map = live[i]->map_.get();
@@ -846,16 +892,86 @@ void BlobStorage::prefetch(const Blob* blobs, std::size_t count) const
 
 std::size_t BlobStorage::prefetch(Txn& txn, const Slice* keys, std::size_t count) const
 {
-    std::vector<Blob> blobs(count);
-    const std::size_t found = findMany(txn, keys, count, blobs.data());
-    prefetch(blobs.data(), blobs.size());
+    Db db;
+    if (!impl_->indexFor(txn, db) || count == 0)
+        return 0;
+
+    std::uint32_t stackOrder[64];
+    std::vector<std::uint32_t> heapOrder;
+    std::uint32_t* order =
+        count <= 64 ? stackOrder : (heapOrder.resize(count), heapOrder.data());
+    std::iota(order, order + count, 0u);
+    if (count > 1)
+        std::sort(order, order + count, [&](std::uint32_t a, std::uint32_t b) {
+            return keys[a].compare(keys[b]) < 0;
+        });
+
+    std::pair<std::uint64_t, std::uint64_t> stackSpans[64];
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> heapSpans;
+    std::pair<std::uint64_t, std::uint64_t>* spans =
+        count <= 64 ? stackSpans : (heapSpans.resize(count), heapSpans.data());
+
+    Cursor cur = db.cursor();
+    Slice v;
+    std::size_t found = 0;
+    std::size_t live = 0;
+    std::uint64_t maxEnd = 0;
+    for (std::size_t idx = 0; idx < count; ++idx) {
+        if (!cur.seekExact(keys[order[idx]], v))
+            continue;
+        std::uint64_t offset = 0, size = 0, checksum = 0;
+        bool known = false;
+        std::string_view name;
+        if (!internal::decodeIndex(v, offset, size, checksum, name, known))
+            throw Error(ErrorCode::Corrupted, "malformed archive index record");
+        if (offset < kBlock || offset % kBlock != 0 || size > UINT64_MAX - offset)
+            throw Error(ErrorCode::Corrupted, "archive index record has an invalid range");
+        ++found;
+        if (size > 0) {
+            const std::uint64_t end = offset + size;
+            spans[live++] = {offset, end};
+            maxEnd = std::max(maxEnd, end);
+        }
+    }
+    if (live == 0)
+        return found;
+
+    const auto m = impl_->mapped(maxEnd);
+    if (!m)
+        return found;
+    const std::size_t msize = m->mappedSize.load(std::memory_order_acquire);
+    const internal::os::Mapping view{m->m.base, msize, 0};
+
+    std::sort(spans, spans + live);
+    std::uint64_t begin = spans[0].first;
+    std::uint64_t end = spans[0].second;
+    for (std::size_t i = 1; i <= live; ++i) {
+        const bool last = i == live;
+        if (!last && spans[i].first <= end + 4096) {
+            end = std::max(end, spans[i].second);
+            continue;
+        }
+        if (begin < msize)
+            internal::os::advise(view, std::size_t(begin),
+                                 std::size_t(std::min<std::uint64_t>(end, msize) - begin),
+                                 internal::os::Advice::WillNeed);
+        if (last)
+            break;
+        begin = spans[i].first;
+        end = spans[i].second;
+    }
     return found;
 }
 
 void BlobStorage::warm() const
 {
-    if (const auto m = impl_->mapped(impl_->appendAt))
-        internal::os::advise(m->m, 0, std::size_t(impl_->appendAt), internal::os::Advice::WillNeed);
+    if (const auto m = impl_->mapped(impl_->appendAt)) {
+        const std::size_t msize = m->mappedSize.load(std::memory_order_acquire);
+        const internal::os::Mapping view{m->m.base, msize, 0};
+        const std::size_t len = std::min<std::size_t>(std::size_t(impl_->appendAt), msize);
+        if (len > 0)
+            internal::os::advise(view, 0, len, internal::os::Advice::WillNeed);
+    }
 }
 
 std::uint64_t BlobStorage::forEachKey(Txn& txn, Slice prefix,

@@ -44,21 +44,22 @@ public:
         header.pgno = number;
         header.flags = P_OVERFLOW;
         setOvPages(&header, count);
-        os::writeAt(file_, number * pageSize_, &header, sizeof header);
+        if (zeros_.size() < pageSize_)
+            zeros_.resize(pageSize_, std::byte{});
+        const auto padding =
+            std::size_t(count) * pageSize_ - kPageHdr - value.size() - kPageChecksumBytes;
         Checksum64 checksum;
         checksum.update(&header, sizeof header);
-        for (std::size_t offset = 0; offset < value.size();) {
-            const auto bytes = std::min<std::size_t>(1u << 20, value.size() - offset);
-            os::writeAt(file_, number * pageSize_ + kPageHdr + offset, value.data() + offset, bytes);
-            checksum.update(value.data() + offset, bytes);
-            offset += bytes;
-        }
-        std::vector<std::byte> zeros(pageSize_, std::byte{});
-        const auto padding = std::size_t(count) * pageSize_ - kPageHdr - value.size() - kPageChecksumBytes;
-        os::writeAt(file_, number * pageSize_ + kPageHdr + value.size(), zeros.data(), padding);
-        checksum.update(zeros.data(), padding);
-        Little<std::uint64_t> encoded(checksum.digest());
-        os::writeAt(file_, (number + count) * pageSize_ - sizeof encoded, &encoded, sizeof encoded);
+        if (!value.empty())
+            checksum.update(value.data(), value.size());
+        if (padding)
+            checksum.update(zeros_.data(), padding);
+        const Little<std::uint64_t> encoded(checksum.digest());
+        const os::Span parts[4] = {{&header, sizeof header},
+                                   {value.data(), value.size()},
+                                   {zeros_.data(), padding},
+                                   {&encoded, sizeof encoded}};
+        os::writeAtV(file_, number * pageSize_, parts, 4);
         return number;
     }
     void finish(Meta meta)
@@ -67,13 +68,15 @@ public:
         meta.fileSize = next_ * pageSize_;
         meta.checksum = metaChecksum(meta);
         os::resizeFile(file_, meta.fileSize);
-        std::vector<std::uint64_t> bytes(pageSize_ / 8);
+        if (metaBuf_.size() < pageSize_ / 8)
+            metaBuf_.resize(pageSize_ / 8);
+        std::fill(metaBuf_.begin(), metaBuf_.end(), 0);
         for (unsigned slot = 0; slot < 2; ++slot) {
-            auto* page = reinterpret_cast<Page*>(bytes.data());
+            auto* page = reinterpret_cast<Page*>(metaBuf_.data());
             page->pgno = slot;
             page->flags = P_META;
             *metaOf(page) = meta;
-            os::writeAt(file_, slot * pageSize_, bytes.data(), pageSize_);
+            os::writeAt(file_, slot * pageSize_, metaBuf_.data(), pageSize_);
         }
         os::syncFile(file_, true);
     }
@@ -84,6 +87,8 @@ private:
     std::size_t pageSize_;
     PageNo next_ = 2;
     std::uint64_t capacity_ = 0;
+    std::vector<std::byte> zeros_;
+    std::vector<std::uint64_t> metaBuf_;
 };
 
 class BulkTree
@@ -137,9 +142,9 @@ public:
         const auto bytes = leafNodeSize(key.size(), value.size(), big);
         if (pageRoom(leaf_.page()) < bytes + 2)
             flushLeaf();  // previous_ is still the flushed leaf's last key
-        previous_ = key.string();
+        previous_.assign(key.chars(), key.size());
         if (leaf_.page()->nkeys == 0)
-            leaf_.minimum = key.string();
+            leaf_.minimum.assign(key.chars(), key.size());
         auto* node = static_cast<LeafNode*>(leaf_.node(bytes));
         node->flags = flags | (big ? N_BIGDATA : 0);
         node->ksize = std::uint16_t(key.size());
@@ -189,10 +194,14 @@ public:
 
 private:
     /// A PrefixKeys tree's leaf entry, held until its leaf is full: what an
-    /// entry costs depends on the prefix of the keys it ends up with.
-    struct Staged
+    /// entry costs depends on the prefix of the keys it ends up with. Bytes
+    /// live in `stageBytes_` so clearing between leaves keeps capacity.
+    struct StagedMeta
     {
-        std::string key, pay;
+        std::uint32_t keyOff = 0;
+        std::uint32_t keyLen = 0;
+        std::uint32_t payOff = 0;
+        std::uint32_t payLen = 0;
         std::uint32_t vsize = 0;
         std::uint16_t flags = 0;
     };
@@ -208,70 +217,86 @@ private:
     /// A tree in reverse order shares suffixes rather than prefixes.
     bool suffix() const noexcept { return (tree_.flags & std::uint32_t(DbFlags::ReverseKey)) != 0; }
 
-    static std::size_t nodeBytes(const Staged& s, std::size_t plen) noexcept
+    static std::size_t nodeBytes(std::size_t keyLen, std::uint32_t vsize, std::uint16_t flags,
+                                 std::size_t plen) noexcept
     {
-        return 2 + leafNodeSize(s.key.size() - plen, s.vsize, (s.flags & N_BIGDATA) != 0);
+        return 2 + leafNodeSize(keyLen - plen, vsize, (flags & N_BIGDATA) != 0);
+    }
+
+    Slice stagedKey(const StagedMeta& s) const noexcept
+    {
+        return Slice(stageBytes_.data() + s.keyOff, s.keyLen);
     }
 
     void stage(Slice key, Slice value, std::uint16_t flags, bool big)
     {
-        Staged s;
-        s.key = key.string();
-        s.vsize = std::uint32_t(value.size());
-        s.flags = std::uint16_t(flags | (big ? N_BIGDATA : 0));
+        const auto fullFlags = std::uint16_t(flags | (big ? N_BIGDATA : 0));
+        const auto vsize = std::uint32_t(value.size());
         // The leaf's keys so far share stagedPrefix_ bytes; with this one they
         // share what it has in common with the first. Sizes at that prefix are
         // recomputed only when it shrinks, which it does at most once per byte.
         const std::size_t plen =
             staged_.empty()
                 ? key.size()
-                : std::min(stagedPrefix_, commonShared(Slice(staged_[0].key), key, suffix()));
+                : std::min(stagedPrefix_, commonShared(stagedKey(staged_[0]), key, suffix()));
         if (plen != stagedPrefix_) {
             stagedAt_ = 0;
-            for (const Staged& e : staged_)
-                stagedAt_ += nodeBytes(e, plen);
+            for (const StagedMeta& e : staged_)
+                stagedAt_ += nodeBytes(e.keyLen, e.vsize, e.flags, plen);
         }
         const std::size_t usable = file_.pageSize() - kPageHdr - kPageChecksumBytes;
-        const std::size_t whole = stagedWhole_ + nodeBytes(s, 0);
-        const std::size_t shared = stagedAt_ + nodeBytes(s, plen) + prefixBlock(plen);
+        const std::size_t whole = stagedWhole_ + nodeBytes(key.size(), vsize, fullFlags, 0);
+        const std::size_t shared =
+            stagedAt_ + nodeBytes(key.size(), vsize, fullFlags, plen) + prefixBlock(plen);
         if (!staged_.empty() && std::min(whole, shared) > usable) {
             layoutStaged();
             flushLeaf();  // previous_ is still the flushed leaf's last key
             stage(key, value, flags, big);
             return;
         }
+        StagedMeta s;
+        s.vsize = vsize;
+        s.flags = fullFlags;
+        s.keyOff = std::uint32_t(stageBytes_.size());
+        s.keyLen = std::uint32_t(key.size());
+        stageBytes_.insert(stageBytes_.end(), key.data(), key.data() + key.size());
+        s.payOff = std::uint32_t(stageBytes_.size());
         if (big) {
             unsigned count = 0;
             const PageNo first = file_.writeOverflow(value, count);
             tree_.overflowPages += count;
             Little<PageNo> encoded(first);
-            s.pay.assign(reinterpret_cast<const char*>(&encoded), sizeof encoded);
+            const auto* pb = reinterpret_cast<const std::byte*>(&encoded);
+            stageBytes_.insert(stageBytes_.end(), pb, pb + sizeof encoded);
+            s.payLen = std::uint32_t(sizeof encoded);
         } else {
-            s.pay = value.string();
+            if (!value.empty())
+                stageBytes_.insert(stageBytes_.end(), value.data(), value.data() + value.size());
+            s.payLen = std::uint32_t(value.size());
         }
         if (staged_.empty())
-            leaf_.minimum = key.string();
-        previous_ = key.string();
+            leaf_.minimum.assign(key.chars(), key.size());
+        previous_.assign(key.chars(), key.size());
         stagedPrefix_ = plen;
         stagedWhole_ = whole;
-        stagedAt_ += nodeBytes(s, plen);
-        staged_.push_back(std::move(s));
+        stagedAt_ += nodeBytes(s.keyLen, s.vsize, s.flags, plen);
+        staged_.push_back(s);
         ++tree_.entries;
     }
 
     /// Lays the staged entries out in the leaf buffer, ready for flushLeaf().
     void layoutStaged()
     {
-        std::vector<View> views;
-        views.reserve(staged_.size());
-        for (const Staged& s : staged_)
-            views.push_back({Slice(s.key), s.vsize, s.flags,
-                             reinterpret_cast<const std::byte*>(s.pay.data()),
-                             std::uint32_t(s.pay.size())});
-        const unsigned n = unsigned(views.size());
-        layoutLeaf(leaf_.page(), 0, views.data(), n, leafPrefixFor(views.data(), n, suffix()),
+        views_.clear();
+        views_.reserve(staged_.size());
+        for (const StagedMeta& s : staged_)
+            views_.push_back({stagedKey(s), s.vsize, s.flags, stageBytes_.data() + s.payOff,
+                              s.payLen});
+        const unsigned n = unsigned(views_.size());
+        layoutLeaf(leaf_.page(), 0, views_.data(), n, leafPrefixFor(views_.data(), n, suffix()),
                    file_.pageSize(), suffix());
         staged_.clear();
+        stageBytes_.clear();
         stagedPrefix_ = 0;
         stagedWhole_ = 0;
         stagedAt_ = 0;
@@ -333,7 +358,9 @@ private:
     std::vector<Buffer> levels_;
     std::string previous_;
     std::string lastOfPrevious_;  ///< last key of the leaf flushed before this one
-    std::vector<Staged> staged_;
+    std::vector<std::byte> stageBytes_;
+    std::vector<StagedMeta> staged_;
+    std::vector<View> views_;
     std::size_t stagedPrefix_ = 0;  ///< bytes the staged keys share
     std::size_t stagedWhole_ = 0;   ///< their leaf bytes stored whole
     std::size_t stagedAt_ = 0;      ///< their leaf bytes at stagedPrefix_, block excluded
