@@ -138,6 +138,18 @@ void* mapMemory(std::size_t bytes)
     return r.base;
 }
 void unmapMemory(void* p, std::size_t bytes) noexcept { sys::vmUnmap(p, bytes); }
+void* mapSparseMemory(std::size_t bytes, std::size_t& mappedBytes)
+{
+    const sys::VmRegion r = guarded([&] { return sys::vmMapSparse(bytes); });
+    mappedBytes = r.bytes;
+    return r.base;
+}
+void unmapSparseMemory(void* p, std::size_t mappedBytes) noexcept
+{
+    if (p)
+        sys::vmUnmapSparse(sys::VmRegion{p, mappedBytes});
+}
 void discardMemory(void* p, std::size_t bytes) noexcept { sys::vmDiscard(p, bytes); }
+void adviseNoHuge(void* p, std::size_t bytes) noexcept { sys::vmAdviseNoHuge(p, bytes); }
 
 }  // namespace nosql::internal::os

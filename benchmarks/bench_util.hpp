@@ -36,7 +36,10 @@
 #else
 #include <sys/resource.h>
 #include <unistd.h>
-#if defined(__GLIBC__)
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
 #include <malloc.h>
 #endif
 #endif
@@ -81,7 +84,11 @@ inline AllocSnapshot allocSnapshot()
 /// fragmentation.
 inline long long heapBytes()
 {
-#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if defined(__APPLE__)
+    malloc_statistics_t m{};
+    ::malloc_zone_statistics(nullptr, &m);
+    return static_cast<long long>(m.size_allocated);
+#elif defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #if __GLIBC_PREREQ(2, 33)
     const struct mallinfo2 info = mallinfo2();
     return static_cast<long long>(info.arena) + static_cast<long long>(info.hblkhd);
@@ -100,6 +107,13 @@ inline long long residentBytes()
     PROCESS_MEMORY_COUNTERS pmc{};
     if (::GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof pmc))
         return static_cast<long long>(pmc.WorkingSetSize);
+    return 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS)
+        return static_cast<long long>(info.resident_size);
     return 0;
 #else
     FILE* f = std::fopen("/proc/self/statm", "r");

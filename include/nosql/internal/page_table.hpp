@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "base/hash.hpp"
 #include "nosql/internal/format.hpp"
 
 namespace nosql::internal {
@@ -233,7 +234,7 @@ private:
     /// exactly the clustering we are trying to break up.
     std::size_t home(PageNo key) const noexcept
     {
-        return std::size_t((key * 0x9E3779B97F4A7C15ull) >> shift_);
+        return std::size_t((key * base::kGoldenRatio64) >> shift_);
     }
 
     void grow(std::size_t want)

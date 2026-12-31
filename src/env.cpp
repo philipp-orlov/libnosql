@@ -12,6 +12,7 @@
 #ifndef NOSQL_NO_REPLICATION
 #include "nosql/internal/ship_log.hpp"
 #endif
+#include "base/hash.hpp"
 #include "nosql/internal/core.hpp"
 #include "nosql/internal/free_list.hpp"
 
@@ -30,7 +31,7 @@ constexpr bool kReserveMapping = NOSQL_RESERVE_MAPPING != 0;
 /// identifiers that only have to be distinct with overwhelming probability.
 std::uint64_t splitmix64(std::uint64_t& state) noexcept
 {
-    std::uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    std::uint64_t z = (state += base::kGoldenRatio64);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     return z ^ (z >> 31);
@@ -55,7 +56,7 @@ Identity newIdentity() noexcept
     thread_local std::uint64_t state = [] {
         std::uint64_t s = seedWord() ^ (seedWord() << 1);
         s ^= std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
-        s ^= std::hash<std::thread::id>()(std::this_thread::get_id()) * 0x9e3779b97f4a7c15ull;
+        s ^= std::hash<std::thread::id>()(std::this_thread::get_id()) * base::kGoldenRatio64;
         return s;
     }();
     Identity result{};

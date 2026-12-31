@@ -5,10 +5,10 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <string_view>
 #include <vector>
 
+#include "base/hash.hpp"
 #include "nosql/internal/format.hpp"
 
 namespace nosql::internal {
@@ -18,8 +18,9 @@ namespace nosql::internal {
 /// spurious, never missed.
 inline std::uint64_t occKey(std::string_view db, std::string_view key) noexcept
 {
-    const std::uint64_t h = std::hash<std::string_view>{}(db);
-    return h ^ (std::hash<std::string_view>{}(key) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    const std::uint64_t h = base::hashBytes64(db.data(), db.size());
+    const std::uint64_t k = base::hashBytes64(key.data(), key.size());
+    return h ^ (k + base::kGoldenRatio64 + (h << 6) + (h >> 2));
 }
 
 /// The hash every write to sub-database `db` records as well as its key's, and
