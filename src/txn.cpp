@@ -45,8 +45,10 @@ void WriterState::releaseScratch(std::size_t budget) noexcept
     gcKeys.clear();
     gcAdd.clear();
     gcAcc.clear();
+    gcFreedRuns.clear();
     gcPinned.clear();
     gcExempt.clear();
+    gcRemainder.clear();
     carryNext.clear();
     reclaim.clear();
     consumed.clear();
@@ -67,6 +69,13 @@ void WriterState::releaseScratch(std::size_t budget) noexcept
         else
             remaining -= bytes;
     };
+    const auto trimRuns = [&remaining](PageRunList& list) {
+        const std::size_t bytes = list.capacityBytes();
+        if (bytes > remaining)
+            list.release();
+        else
+            remaining -= bytes;
+    };
     trim(owned);
     trim(pool);
     trim(runPool);
@@ -77,10 +86,12 @@ void WriterState::releaseScratch(std::size_t budget) noexcept
     trim(manifest);
     trim(gcKeys);
     trim(gcAdd);
-    trim(gcAcc);
-    trim(gcPinned);
-    trim(gcExempt);
-    trim(reclaim);
+    trimRuns(gcAcc);
+    trimRuns(gcFreedRuns);
+    trimRuns(gcRemainder);
+    trimRuns(gcPinned);
+    trimRuns(gcExempt);
+    trimRuns(reclaim);
     trim(consumed);
     trim(carryNext);
     trim(inlinePages);
@@ -94,7 +105,6 @@ void WriterState::reset() noexcept
     manifestFits = false;
     holdsBuffers = false;
     freeTreeDelta = 0;
-    reclaimPos = 0;
     reclaimNext = 0;
     reclaimNextChunk = 0;
     reclaimSkip = {0, 0};
@@ -285,22 +295,6 @@ Page* TxnImpl::allocBufferRaw(PageNo p, std::uint16_t flags, unsigned npages)
 
 namespace {
 
-/// Merges the sorted tail reclaim[joined..] into the sorted unspent part
-/// reclaim[reclaimPos..joined), dropping the spent prefix. Through the
-/// retained gcAcc rather than std::inplace_merge, which takes a temporary
-/// buffer from the heap whenever both parts are non-empty.
-void mergeReclaimed(TxnImpl* t, std::size_t joined)
-{
-    WriterState& ws = *t->w;
-    std::vector<PageNo>& rc = ws.reclaim;
-    std::vector<PageNo>& out = ws.gcAcc;
-    out.resize(rc.size() - ws.reclaimPos);
-    std::merge(rc.begin() + std::ptrdiff_t(ws.reclaimPos), rc.begin() + std::ptrdiff_t(joined),
-               rc.begin() + std::ptrdiff_t(joined), rc.end(), out.begin());
-    rc.swap(out);
-    ws.reclaimPos = 0;
-}
-
 /// Whether this writer may recycle the GC entry (key, chunk). Beyond
 /// `oldest` (Lazy and None, pinned by the last sync) only exempt chunks
 /// written under the current durable commit qualify.
@@ -313,13 +307,11 @@ bool reclaimable(const TxnImpl* t, TxnId key, std::uint64_t chunk) noexcept
            exemptEpochOf(chunk) == ws.exemptEpoch;
 }
 
-/// `p`, read from the free list, checked before the allocator may hand it out:
-/// a writer that took a damaged number would write outside the file it maps.
-PageNo freePageNumber(const TxnImpl* t, PageNo p)
+/// Validates a run read from the free list before the allocator may hand it out.
+void checkFreeRun(const TxnImpl* t, PageNo first, std::uint64_t len)
 {
-    if (p < 2 || p > t->lastPgno)
+    if (first < 2 || len == 0 || first > t->lastPgno || len - 1 > t->lastPgno - first)
         throw Error(ErrorCode::Corrupted, "free list names a page outside the store");
-    return p;
 }
 
 /// Absorbs the snapshot's inline entry into the reclaim list if this writer
@@ -336,12 +328,16 @@ bool absorbInline(TxnImpl* t)
     const std::size_t d = t->meta.deferredCount, n = t->meta.inlineCount;
     if (d + n > t->meta.deferredPages.size())
         throw Error(ErrorCode::Corrupted, "invalid inline free-list count");
-    const std::size_t joined = ws.reclaim.size();
-    ws.reclaim.resize(joined + n);
-    for (std::size_t i = 0; i < n; ++i)
-        ws.reclaim[joined + i] = freePageNumber(t, t->meta.deferredPages[d + i]);
-    std::sort(ws.reclaim.begin() + std::ptrdiff_t(joined), ws.reclaim.end());
-    mergeReclaimed(t, joined);
+    PageRunList& batch = ws.gcFreedRuns;
+    batch.clear();
+    batch.reserveRuns(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const PageNo p = t->meta.deferredPages[d + i];
+        checkFreeRun(t, p, 1);
+        batch.pushRaw(p, 1);
+    }
+    batch.normalize();
+    ws.reclaim.mergeWith(batch, ws.gcAcc);
     ws.inlineAbsorbed = true;
     return true;
 }
@@ -368,13 +364,9 @@ bool reclaimMore(TxnImpl* t)
     }
     TxnId key;
     std::uint64_t chunk;
-    // The entry after (k, ch) in key order.
     const auto after = [](TxnId k, std::uint64_t ch) {
         return ch == ~std::uint64_t(0) ? TxnImpl::GcKey(k + 1, 0) : TxnImpl::GcKey(k, ch + 1);
     };
-    // Everything the scan passes over is above `oldest` and waits for a sync or
-    // for another durable commit's epoch; the next scan under the same bounds
-    // starts where this one stops (EnvImpl::reclaimSkip).
     const auto passedTo = [&ws](TxnImpl::GcKey to) { ws.reclaimSkip = std::max(ws.reclaimSkip, to); };
     bool jumped = false;
     for (;;) {
@@ -390,7 +382,6 @@ bool reclaimMore(TxnImpl* t)
         }
         if (reclaimable(t, key, chunk))
             break;
-        // Waits for the next sync; this transaction passes over it.
         if (!jumped && TxnImpl::GcKey(key, chunk) < ws.reclaimSkip) {
             jumped = true;
             if (!cursorSeek(c, freeKey(ws.reclaimSkip.first, ws.reclaimSkip.second).slice())) {
@@ -409,19 +400,18 @@ bool reclaimMore(TxnImpl* t)
         passedTo(after(key, chunk));
     const Slice v = cursorValue(c);
     std::size_t n = 0;
-    const std::size_t joined = ws.reclaim.size();
-    if (!forEachFreePage(v, freeChunkLimit(t->pageSize()), n, [](PageNo) {}))
+    PageRunList& incoming = ws.gcFreedRuns;
+    incoming.clear();
+    if (!forEachFreeRun(v, freeChunkLimit(t->pageSize()), n, [&](PageNo first, std::uint64_t len) {
+            checkFreeRun(t, first, len);
+            incoming.pushRaw(first, len);
+        }))
         throw Error(ErrorCode::Corrupted, "invalid free-list value");
-    ws.reclaim.resize(joined + n);
-    std::size_t index = joined;
-    forEachFreePage(v, n, n, [&](PageNo p) { ws.reclaim[index++] = freePageNumber(t, p); });
-    // Keep the unspent part fully ordered, not just the new tail: allocating a
-    // multi-page overflow run scans it for a contiguous stretch.
-    std::sort(ws.reclaim.begin() + std::ptrdiff_t(joined), ws.reclaim.end());
-    mergeReclaimed(t, joined);
+    incoming.normalize();
+    ws.reclaim.mergeWith(incoming, ws.gcAcc);
+    incoming.clear();
     ws.consumed.emplace_back(key, chunk);
     ws.freeTreeDelta -= std::int64_t(n);
-    // Resume after this chunk; past the last chunk number, at the next id.
     ws.reclaimNext = chunk == kInlineChunk ? key + 1 : key;
     ws.reclaimNextChunk = chunk == kInlineChunk ? 0 : chunk + 1;
     return n > 0;
@@ -460,32 +450,23 @@ PageNo TxnImpl::allocPages(unsigned count)
     // back through the free list like any others.
     constexpr int kRunScanBudget = 4;
     for (int attempt = 0;; ++attempt) {
-        auto& rc = rw.reclaim;
-        std::size_t& pos = rw.reclaimPos;
-        if (!rw.noSpend && pos < rc.size()) {
+        PageRunList& rc = rw.reclaim;
+        if (!rw.noSpend && !rc.empty()) {
             if (count == 1) {
-                const PageNo p = rc[pos++];
+                const PageNo p = rc.popOne();
                 if (env->deferredMeta())
                     env->noteBorn(p, 1);
                 return p;
             }
-            // The list is sorted, so a contiguous stretch of `count` pages shows
-            // up as a matching first and last page number.
-            for (std::size_t i = pos; i + count <= rc.size(); ++i) {
-                if (rc[i] + count - 1 == rc[i + count - 1]) {
-                    const PageNo p = rc[i];
-                    rc.erase(rc.begin() + std::ptrdiff_t(i),
-                             rc.begin() + std::ptrdiff_t(i + count));
-                    if (env->deferredMeta())
-                        env->noteBorn(p, count);
-                    return p;
-                }
+            const PageNo p = rc.takeContiguous(count);
+            if (p != kInvalidPage) {
+                if (env->deferredMeta())
+                    env->noteBorn(p, count);
+                return p;
             }
         }
-        // Counted in chunks' worth of pages scanned, so a free list of many
-        // small entries gets the same search as one of a few full ones.
         if (count > 1 && attempt >= kRunScanBudget &&
-            (rc.size() - pos >= kRunScanBudget * freeChunkPages(pageSize()) ||
+            (rc.pageCount() >= kRunScanBudget * freeChunkPages(pageSize()) ||
              attempt >= kRunScanBudget * 16))
             break;
         if (!reclaimMore(r))
@@ -571,26 +552,29 @@ void flushNamedTrees(TxnImpl* t)
     }
 }
 
-/// Records sorted, distinct `pages` under free-list key `key`: as runs where
-/// `runs` allows them (the store is at format 8) and they take less room
-/// (free_list.hpp), else as an array.
-void putFreeChunk(CursorImpl& c, Slice key, const PageNo* pages, std::size_t n, bool runs)
+/// Records sorted, disjoint `runs` covering `totalPages` under free-list key
+/// `key`: as varint runs where `useRuns` allows (format 8+) and they are shorter,
+/// else expanded into a little-endian PageNo array.
+void putFreeChunkRuns(CursorImpl& c, Slice key, const PageRun* runs, std::size_t nRuns,
+                      std::size_t totalPages, bool useRuns)
 {
-    const std::size_t packed = runs ? freeRunsBytes(pages, n) : 0;
+    const std::size_t packed = useRuns ? freeRunsBytesFromRuns(runs, nRuns, totalPages) : 0;
     WritableSlice w;
     if (packed) {
         treePut(c, key, Slice(nullptr, packed), PutMode::Upsert, &w);
-        writeFreeRuns(w.data(), packed, pages, n);
+        writeFreeRunsFromRuns(w.data(), packed, runs, nRuns);
         return;
     }
-    treePut(c, key, Slice(nullptr, n * sizeof(PageNo)), PutMode::Upsert, &w);
-    for (std::size_t index = 0; index < n; ++index)
-        writeLittle(w.data() + index * sizeof(PageNo), pages[index]);
+    treePut(c, key, Slice(nullptr, totalPages * sizeof(PageNo)), PutMode::Upsert, &w);
+    std::byte* dst = w.data();
+    for (std::size_t r = 0; r < nRuns; ++r) {
+        for (std::uint64_t k = 0; k < runs[r].count; ++k) {
+            writeLittle(dst, runs[r].first + k);
+            dst += sizeof(PageNo);
+        }
+    }
 }
 
-/// Fold this transaction's retired pages into the GC tree and drop the
-/// entries it consumed. Reclamation is switched off for the duration so the
-/// procedure cannot feed on its own output.
 void updateFreelist(TxnImpl* t)
 {
     WriterState& ws = *t->w;
@@ -602,7 +586,7 @@ void updateFreelist(TxnImpl* t)
         absorbInline(t);
         if (ws.inlineAbsorbed || !t->meta.inlineCount) {
             const std::vector<PageNo>& carried = t->env->carryOver;
-            const std::size_t unspent = ws.reclaim.size() - ws.reclaimPos;
+            const std::size_t unspent = ws.reclaim.pageCount();
             offTree = ws.pending.size() + ws.loose.size() + carried.size() + unspent <= kInlineMax;
             const auto born = [t](PageNo p) { return t->env->isBorn(p); };
             offTree = offTree && std::all_of(ws.pending.begin(), ws.pending.end(), born) &&
@@ -617,7 +601,7 @@ void updateFreelist(TxnImpl* t)
         const std::size_t chunkReserve =
             retired > 16 ? (retired + chunkPages - 1) / chunkPages / 2 + 1 : 0;
         const std::size_t reserve = 2 * (std::size_t(t->treeAt(kFreeDbi).depth) + 1) + chunkReserve;
-        while (ws.reclaim.size() - ws.reclaimPos + ws.loose.size() < reserve)
+        while (ws.reclaim.pageCount() + ws.loose.size() < reserve)
             if (!reclaimMore(t))
                 break;
     }
@@ -652,113 +636,125 @@ void updateFreelist(TxnImpl* t)
     ws.inlinePages.clear();
 
     std::vector<PageNo>& freed = ws.gcAdd;
-    std::vector<PageNo>& acc = ws.gcAcc;
+    PageRunList& freedRuns = ws.gcFreedRuns;
+    PageRunList& acc = ws.gcAcc;
     freed.clear();
+    freedRuns.clear();
     const std::size_t chunkPages = freeChunkPages(t->pageSize());
     const bool runs = metaVersion(t->meta) >= kFormatPrefix || ws.prefixFormat;
+    Arena::Scope chunkScope(t->env->writeScratch);
+    PageRun* chunkRuns = t->env->writeScratch.allocArray<PageRun>(chunkPages);
+    const auto writeRunList = [&](const PageRunList& list, auto makeKey) -> std::size_t {
+        if (list.empty())
+            return 0;
+        std::size_t i = 0;
+        auto cur = list.chunkCursor();
+        for (;;) {
+            std::size_t chunkTotal = 0;
+            const std::size_t nRuns = cur.nextChunk(chunkPages, chunkRuns, chunkTotal);
+            if (!nRuns)
+                break;
+            putFreeChunkRuns(c, makeKey(i++).slice(), chunkRuns, nRuns, chunkTotal, runs);
+        }
+        return i;
+    };
+
     std::size_t written = 0;
     constexpr int kMaxRounds = 8;
     bool inlineFreed = false;
     bool inlineExempt = false;
-    std::vector<PageNo>& remainder = ws.gcRemainder;
+    PageRunList& remainder = ws.gcRemainder;
     std::size_t writtenOld = 0;
     std::size_t writtenExempt = 0;
     std::size_t listed = 0;
-    static const std::vector<PageNo> kNone;
-    std::vector<PageNo>& pinned = ws.gcPinned;
-    std::vector<PageNo>& exempt = ws.gcExempt;
-    const std::vector<PageNo>* retired = &freed;
+    static const PageRunList kNone;
+    PageRunList& pinned = ws.gcPinned;
+    PageRunList& exempt = ws.gcExempt;
+    const PageRunList* retired = &freedRuns;
     for (int round = 0;; ++round) {
         freed.insert(freed.end(), ws.pending.begin(), ws.pending.end());
         ws.pending.clear();
         freed.insert(freed.end(), ws.loose.begin(), ws.loose.end());
         ws.loose.clear();
 
-        const std::size_t spent = ws.reclaimPos;
-        const std::size_t left = ws.reclaim.size();
+        const std::size_t left = ws.reclaim.pageCount();
 
         std::sort(freed.begin(), freed.end());
         freed.erase(std::unique(freed.begin(), freed.end()), freed.end());
-        const auto remainderBegin = ws.reclaim.begin() + std::ptrdiff_t(ws.reclaimPos);
-        acc.resize(freed.size() + std::size_t(ws.reclaim.end() - remainderBegin));
-        const auto accEnd = std::set_union(freed.begin(), freed.end(), remainderBegin,
-                                           ws.reclaim.end(), acc.begin());
-        acc.resize(std::size_t(accEnd - acc.begin()));
+        freedRuns.assignPages(freed);
+        acc.unionOf(freedRuns, ws.reclaim);
 
         if (round + 1 >= kMaxRounds)
             ws.noSpend = true;
 
-        assignGrowing(remainder, remainderBegin, ws.reclaim.end());
-        const std::size_t oldChunks = (remainder.size() + chunkPages - 1) / chunkPages;
+        remainder.assignGrowing(ws.reclaim);
+        const std::size_t oldChunks = (remainder.pageCount() + chunkPages - 1) / chunkPages;
         const bool useOldKeys = keepReusable && oldChunks <= kRemainderChunks;
         pinned.clear();
         exempt.clear();
         if (useOldKeys) {
             for (const PageNo p : freed)
-                (t->env->isBorn(p) ? exempt : pinned).push_back(p);
+                (t->env->isBorn(p) ? exempt : pinned).pushRaw(p, 1);
         } else {
-            assignGrowing(pinned, freed.begin(), freed.end());
+            pinned.assignGrowing(freedRuns);
         }
-        if (offTree && round == 0 && useOldKeys && pinned.empty() && acc.size() <= kInlineMax) {
-            assignGrowing(pinned, acc.begin(), acc.end());
+        if (offTree && round == 0 && useOldKeys && pinned.empty() && acc.pageCount() <= kInlineMax) {
+            pinned.assignGrowing(acc);
             retired = &pinned;
             inlineFreed = !pinned.empty();
             inlineExempt = true;
             break;
         }
-        inlineExempt = useOldKeys && pinned.empty() && !exempt.empty() && exempt.size() <= kInlineMax;
+        inlineExempt =
+            useOldKeys && pinned.empty() && !exempt.empty() && exempt.pageCount() <= kInlineMax;
         if (inlineExempt) {
             pinned.swap(exempt);
             exempt.clear();
         }
-        retired = useOldKeys ? &pinned : &freed;
-        inlineFreed = !retired->empty() && retired->size() <= kInlineMax;
-        const std::vector<PageNo>& record = useOldKeys    ? (inlineFreed ? kNone : pinned)
-                                            : inlineFreed ? remainder
-                                                          : acc;
+        retired = useOldKeys ? &pinned : &freedRuns;
+        inlineFreed = !retired->empty() && retired->pageCount() <= kInlineMax;
+        const PageRunList& record = useOldKeys    ? (inlineFreed ? kNone : pinned)
+                                    : inlineFreed ? remainder
+                                                  : acc;
         const std::size_t exemptChunks =
-            useOldKeys ? (exempt.size() + chunkPages - 1) / chunkPages : 0;
-        for (std::size_t i = 0; i < exemptChunks; ++i) {
-            const std::size_t first = i * chunkPages;
-            const std::size_t n = std::min(chunkPages, exempt.size() - first);
-            putFreeChunk(c, freeKey(t->txnid, exemptChunk(ws.exemptEpoch, i)).slice(),
-                         exempt.data() + first, n, runs);
-        }
+            useOldKeys
+                ? writeRunList(exempt, [&](std::size_t i) {
+                      return freeKey(t->txnid, exemptChunk(ws.exemptEpoch, i));
+                  })
+                : 0;
         for (std::size_t i = exemptChunks; i < writtenExempt; ++i)
             treeDel(c, freeKey(t->txnid, exemptChunk(ws.exemptEpoch, i)).slice());
         writtenExempt = exemptChunks;
-        const std::size_t keptOld = useOldKeys ? oldChunks : 0;
-        for (std::size_t i = 0; i < keptOld; ++i) {
-            const std::size_t first = i * chunkPages;
-            const std::size_t n = std::min(chunkPages, remainder.size() - first);
-            putFreeChunk(c, freeKey(ws.oldest, remainderChunk(t->txnid, i)).slice(),
-                         remainder.data() + first, n, runs);
-        }
+        const std::size_t keptOld =
+            useOldKeys
+                ? writeRunList(remainder, [&](std::size_t i) {
+                      return freeKey(ws.oldest, remainderChunk(t->txnid, i));
+                  })
+                : 0;
         for (std::size_t i = keptOld; i < writtenOld; ++i)
             treeDel(c, freeKey(ws.oldest, remainderChunk(t->txnid, i)).slice());
         writtenOld = keptOld;
 
-        const std::size_t chunks = (record.size() + chunkPages - 1) / chunkPages;
-        for (std::size_t i = 0; i < chunks; ++i) {
-            const std::size_t first = i * chunkPages;
-            const std::size_t n = std::min(chunkPages, record.size() - first);
-            putFreeChunk(c, freeKey(t->txnid, i).slice(), record.data() + first, n, runs);
-        }
+        const std::size_t chunks =
+            writeRunList(record, [&](std::size_t i) { return freeKey(t->txnid, i); });
         for (std::size_t i = chunks; i < written; ++i)
             treeDel(c, freeKey(t->txnid, i).slice());
         written = chunks;
-        listed = record.size() + (useOldKeys ? remainder.size() + exempt.size() : 0);
+        listed = record.pageCount() + (useOldKeys ? remainder.pageCount() + exempt.pageCount() : 0);
         if (acc.empty())
             break;
 
-        const bool settled = ws.pending.empty() && ws.loose.empty() && ws.reclaimPos == spent &&
-                             ws.reclaim.size() == left;
+        const bool settled =
+            ws.pending.empty() && ws.loose.empty() && ws.reclaim.pageCount() == left;
         if (settled || round + 1 >= kMaxRounds)
             break;
     }
     ws.freeTreeDelta += std::int64_t(listed);
     if (inlineFreed) {
-        assignGrowing(ws.inlinePages, retired->begin(), retired->end());
+        if (ws.inlinePages.capacity() < retired->pageCount())
+            ws.inlinePages.reserve(std::max(retired->pageCount(), 2 * ws.inlinePages.capacity()));
+        ws.inlinePages.clear();
+        retired->forEachPage([&](PageNo p) { ws.inlinePages.push_back(p); });
         ws.inlineOurs = true;
         ws.inlineOursExempt = inlineExempt;
     }
@@ -776,7 +772,6 @@ void updateFreelist(TxnImpl* t)
     ws.pending.clear();
     ws.loose.clear();
     ws.reclaim.clear();
-    ws.reclaimPos = 0;
     ws.noAbsorb = false;
     ws.noSpend = false;
 }
@@ -839,6 +834,8 @@ void writePages(TxnImpl* t)
 
     std::vector<std::pair<PageNo, PageNo>>& runs = ws.flushRuns;  // inclusive
     runs.clear();
+    if (idCount > runs.capacity())
+        runs.reserve(std::max<std::size_t>(idCount, std::max<std::size_t>(16, runs.capacity() * 2)));
     auto* spans = kWriteThroughMapping
                       ? nullptr
                       : e->writeScratch.allocArray<os::Span>(idCount ? idCount : 1);
@@ -1521,52 +1518,32 @@ void absorbFreeList(TxnImpl* t)
 PageNo shrinkLimit(const TxnImpl* t, std::uint64_t slack)
 {
     const WriterState& ws = *t->w;
-    const std::uint64_t free = ws.reclaim.size() - ws.reclaimPos;
+    const std::uint64_t free = ws.reclaim.pageCount();
     const std::uint64_t end = std::uint64_t(t->lastPgno) + 1 + slack;
     return end > free + 2 ? PageNo(end - free) : PageNo(2);
 }
 
 std::size_t freeBelow(const TxnImpl* t, PageNo limit)
 {
-    const WriterState& ws = *t->w;
-    const auto begin = ws.reclaim.begin() + std::ptrdiff_t(ws.reclaimPos);
-    return std::size_t(std::lower_bound(begin, ws.reclaim.end(), limit) - begin);
+    return t->w->reclaim.freeBelow(limit);
 }
 
 PageNo allocBelow(TxnImpl* t, unsigned count, PageNo limit)
 {
     WriterState& ws = *t->w;
-    auto& rc = ws.reclaim;
     if (ws.noSpend)
         return kInvalidPage;
-    for (std::size_t i = ws.reclaimPos; i + count <= rc.size() && rc[i] + count - 1 < limit; ++i) {
-        if (rc[i] + count - 1 == rc[i + count - 1]) {
-            const PageNo p = rc[i];
-            if (i == ws.reclaimPos && count == 1)
-                ++ws.reclaimPos;
-            else
-                rc.erase(rc.begin() + std::ptrdiff_t(i), rc.begin() + std::ptrdiff_t(i + count));
-            if (t->env->deferredMeta())
-                t->env->noteBorn(p, count);
-            return p;
-        }
-    }
-    return kInvalidPage;
+    const PageNo p = ws.reclaim.takeContiguous(count, limit);
+    if (p != kInvalidPage && t->env->deferredMeta())
+        t->env->noteBorn(p, count);
+    return p;
 }
 
 std::uint64_t cutFreeTail(TxnImpl* t)
 {
-    WriterState& ws = *t->w;
-    auto& rc = ws.reclaim;
-    std::size_t k = 0;
-    while (k < rc.size() - ws.reclaimPos && rc[rc.size() - 1 - k] == t->lastPgno - k &&
-           t->lastPgno - k > 1)
-        ++k;
-    if (!k)
-        return 0;
-    rc.resize(rc.size() - k);
-    t->lastPgno -= k;
-    t->env->validation.invalidate(t->lastPgno + 1, unsigned(k));
+    const std::uint64_t k = t->w->reclaim.cutTail(t->lastPgno);
+    if (k)
+        t->env->validation.invalidate(t->lastPgno + 1, unsigned(k));
     return k;
 }
 

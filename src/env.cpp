@@ -91,6 +91,8 @@ EnvImpl::~EnvImpl()
     txnPool.clear();
     readerSlots.reset();
     buffers.purge();
+    if (bornWords)
+        os::unmapSparseMemory(bornWords, bornMappedBytes);
     staleRegions.clear();
     region.reset();
     if (fd != os::kInvalidFile)

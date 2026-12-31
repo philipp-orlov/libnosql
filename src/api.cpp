@@ -276,7 +276,7 @@ Txn Env::beginWriter()
         // Pages handed out under an older durable commit may be named by the
         // current one: start the record afresh (writer only, under writeMtx).
         if (e->deferredMeta() && e->bornEpoch != ws.exemptEpoch) {
-            std::fill(e->born.begin(), e->born.end(), 0);
+            e->clearBorn();
             e->bornEpoch = ws.exemptEpoch;
         }
         // Pre-size the hot per-commit containers so a typical transaction fills

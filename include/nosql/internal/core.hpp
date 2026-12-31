@@ -21,6 +21,7 @@
 #include "nosql/internal/key_prefix.hpp"
 #include "nosql/internal/occ_log.hpp"
 #include "nosql/internal/os.hpp"
+#include "nosql/internal/page_run_list.hpp"
 #include "nosql/internal/page_table.hpp"
 #include "nosql/internal/validation_cache.hpp"
 #include "nosql/internal/writer_slot.hpp"
@@ -243,7 +244,11 @@ struct EnvImpl
     /// Lazy and None, writer only: a bit per page handed out while
     /// `bornEpoch` was the newest durable commit. That snapshot never names
     /// such a page, so once retired it waits for readers, not for a sync.
-    std::vector<std::uint64_t> born;
+    std::uint64_t* bornWords = nullptr;
+    std::size_t bornWordCap = 0;
+    std::size_t bornMappedBytes = 0;
+    std::size_t bornLo = 0;
+    std::size_t bornHi = 0;
     TxnId bornEpoch = 0;
     /// Writer only (guarded by `mtx`): the inline free-list entry of the newest commit,
     /// Meta::inlineTxn == inlineExemptTxn, lists only pages that no durable snapshot
@@ -255,18 +260,54 @@ struct EnvImpl
     /// page. Zero when the entry is not such a one.
     TxnId inlineExemptTxn = 0;
     TxnId inlineExemptEpoch = 0;
+    void ensureBorn(std::size_t needWords)
+    {
+        if (bornWordCap >= needWords)
+            return;
+        const std::size_t nextWords =
+            std::max<std::size_t>(std::max<std::size_t>(needWords, 4096), bornWordCap * 2);
+        std::size_t nextMapped = 0;
+        auto* next = static_cast<std::uint64_t*>(
+            os::mapSparseMemory(nextWords * sizeof(std::uint64_t), nextMapped));
+        if (bornWords && bornLo < bornHi)
+            std::memcpy(next + bornLo, bornWords + bornLo,
+                        (bornHi - bornLo) * sizeof(std::uint64_t));
+        if (bornWords)
+            os::unmapSparseMemory(bornWords, bornMappedBytes);
+        bornWords = next;
+        bornWordCap = nextMapped / sizeof(std::uint64_t);
+        bornMappedBytes = nextMapped;
+    }
+    void clearBorn() noexcept
+    {
+        if (bornWords && bornLo < bornHi)
+            std::memset(bornWords + bornLo, 0, (bornHi - bornLo) * sizeof(std::uint64_t));
+        bornLo = 0;
+        bornHi = 0;
+    }
     void noteBorn(PageNo first, unsigned count)
     {
-        const std::size_t need = std::size_t((first + count - 1) / 64 + 1);
-        if (born.size() < need)
-            born.resize(std::max(need, born.size() * 2));
+        if (count == 0)
+            return;
+        const PageNo last = first + count - 1;
+        const std::size_t w0 = std::size_t(first / 64);
+        const std::size_t w1 = std::size_t(last / 64);
+        if (w1 + 1 > bornWordCap)
+            ensureBorn(w1 + 1);
         for (PageNo p = first; p < first + count; ++p)
-            born[std::size_t(p / 64)] |= std::uint64_t(1) << (p % 64);
+            bornWords[std::size_t(p / 64)] |= std::uint64_t(1) << (p % 64);
+        if (bornLo == bornHi) {
+            bornLo = w0;
+            bornHi = w1 + 1;
+        } else {
+            bornLo = std::min(bornLo, w0);
+            bornHi = std::max(bornHi, w1 + 1);
+        }
     }
     bool isBorn(PageNo p) const noexcept
     {
         const std::size_t w = std::size_t(p / 64);
-        return w < born.size() && ((born[w] >> (p % 64)) & 1u);
+        return w >= bornLo && w < bornHi && ((bornWords[w] >> (p % 64)) & 1u);
     }
     /// Writer only: where the free-tree scan of the commit that produced snapshot `commit` stopped
     /// finding anything it could reuse. Under Lazy and None the entries a sync holds back sit
@@ -593,9 +634,10 @@ struct WriterState
 
     /// Free-list update scratch, kept here so a commit reuses its capacity.
     std::vector<GcKey> gcKeys;
-    std::vector<PageNo> gcRemainder;  ///< updateFreelist scratch, kept between commits
-    std::vector<PageNo> gcAdd, gcAcc;
-    std::vector<PageNo> gcPinned, gcExempt;  ///< `gcAdd` split by EnvImpl::isBorn
+    PageRunList gcRemainder;  ///< updateFreelist scratch, kept between commits
+    std::vector<PageNo> gcAdd;
+    PageRunList gcAcc, gcFreedRuns;
+    PageRunList gcPinned, gcExempt;  ///< `gcAdd` split by EnvImpl::isBorn
     /// The environment's next `carryOver`, built by the commit and swapped in
     /// only once it is published: a commit refused part-way leaves the
     /// environment's list as it was.
@@ -604,8 +646,7 @@ struct WriterState
     std::int64_t freeTreeDelta = 0;
 
     // --- reclaim state, root write transaction only ---
-    std::vector<PageNo> reclaim;  ///< sorted free pages pulled from the GC tree
-    std::size_t reclaimPos = 0;   ///< how far into `reclaim` we have handed out
+    PageRunList reclaim;          ///< sorted free-page runs pulled from the GC tree
     std::vector<GcKey> consumed;  ///< GC chunks absorbed into `reclaim`
     TxnId reclaimNext = 0;        ///< scan cursor into the GC tree ...
     std::uint64_t reclaimNextChunk = 0;  ///< ... and the chunk to resume at
