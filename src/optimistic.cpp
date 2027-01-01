@@ -43,7 +43,7 @@ public:
     void clear() noexcept
     {
         if (count_) {
-            std::memset(slots_.data(), 0, slots_.size() * sizeof(Slot));
+            std::memset(static_cast<void*>(slots_.data()), 0, slots_.size() * sizeof(Slot));
             count_ = 0;
         }
     }
