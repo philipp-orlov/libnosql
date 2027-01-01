@@ -266,7 +266,13 @@ int commandDump(const std::string& path, const DumpOptions& opts)
         // Db::prefix() honours both byte-order and ReverseKey sub-databases,
         // and the lazy range stops early when the limit is hit.
         class Db d = t.db(opts.name);
-        for (auto [k, v] : (opts.hasPrefix ? d.prefix(Slice(opts.prefix)) : d.all())) {
+        // Two returns, not a conditional expression: MSVC copies the operand of one, and a Range has no copy.
+        const auto entries = [&] {
+            if (opts.hasPrefix)
+                return d.prefix(Slice(opts.prefix));
+            return d.all();
+        };
+        for (auto [k, v] : entries()) {
             keyWriter.print(k);
             if (!opts.keysOnly) {
                 std::fputs(" = ", stdout);
