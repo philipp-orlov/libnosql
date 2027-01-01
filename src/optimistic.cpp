@@ -7,11 +7,11 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iterator>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,6 +22,95 @@ namespace nosql {
 
 using internal::EnvImpl;
 using internal::TxnId;
+
+namespace {
+
+/// Open-addressed power-of-two map from 64-bit occKey hash to op index,
+/// avoiding per-node heap allocations in std::unordered_map.
+class FlatOpIndex
+{
+public:
+    struct Slot
+    {
+        std::uint64_t hash = 0;
+        std::uint32_t opPlusOne = 0;  ///< 0 = empty; else opIndex + 1
+        std::uint32_t pad = 0;
+    };
+
+    bool empty() const noexcept { return count_ == 0; }
+    std::size_t capacity() const noexcept { return slots_.size(); }
+
+    void clear() noexcept
+    {
+        if (count_) {
+            std::memset(slots_.data(), 0, slots_.size() * sizeof(Slot));
+            count_ = 0;
+        }
+    }
+
+    void release() noexcept
+    {
+        std::vector<Slot>().swap(slots_);
+        mask_ = 0;
+        count_ = 0;
+    }
+
+    const std::uint32_t* find(std::uint64_t h) const noexcept
+    {
+        if (!count_)
+            return nullptr;
+        std::size_t i = std::size_t(h) & mask_;
+        for (;;) {
+            const Slot& s = slots_[i];
+            if (!s.opPlusOne)
+                return nullptr;
+            if (s.hash == h)
+                return &s.opPlusOne;
+            i = (i + 1) & mask_;
+        }
+    }
+
+    void set(std::uint64_t h, std::uint32_t opIndex)
+    {
+        if (slots_.empty())
+            grow(64);
+        else if (count_ + 1 > slots_.size() - slots_.size() / 4)
+            grow(slots_.size() * 2);
+        std::size_t i = std::size_t(h) & mask_;
+        for (;;) {
+            Slot& s = slots_[i];
+            if (!s.opPlusOne) {
+                s.hash = h;
+                s.opPlusOne = opIndex + 1;
+                ++count_;
+                return;
+            }
+            if (s.hash == h) {
+                s.opPlusOne = opIndex + 1;
+                return;
+            }
+            i = (i + 1) & mask_;
+        }
+    }
+
+private:
+    void grow(std::size_t cap)
+    {
+        std::vector<Slot> old(cap);
+        old.swap(slots_);
+        mask_ = cap - 1;
+        count_ = 0;
+        for (const Slot& s : old)
+            if (s.opPlusOne)
+                set(s.hash, s.opPlusOne - 1);
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t mask_ = 0;
+    std::size_t count_ = 0;
+};
+
+}  // namespace
 
 struct OptimisticTxn::Impl
 {
@@ -52,7 +141,7 @@ struct OptimisticTxn::Impl
     bool scanning = false;
     /// Latest op per key hash, built once a transaction has kIndexAfter writes;
     /// below that a backward scan is faster.
-    std::unordered_map<std::uint64_t, std::uint32_t> index;
+    FlatOpIndex index;
     static constexpr std::size_t kIndexAfter = 32;
 
     /// Snapshot sub-database handles by name. Only the first dbCount entries are
@@ -75,11 +164,12 @@ struct OptimisticTxn::Impl
     const Op* find(std::uint64_t h, Slice db, Slice key) const noexcept
     {
         if (!index.empty()) {
-            const auto it = index.find(h);
-            if (it == index.end())
+            const std::uint32_t* p = index.find(h);
+            if (!p)
                 return nullptr;
-            if (matches(ops[it->second], db, key))
-                return &ops[it->second];
+            const std::uint32_t idx = *p - 1;
+            if (matches(ops[idx], db, key))
+                return &ops[idx];
             // Another key with the same hash was written later: scan for ours.
         }
         for (std::size_t i = ops.size(); i-- > 0;)
@@ -138,10 +228,10 @@ struct OptimisticTxn::Impl
         written.push_back(op.hash);
         written.push_back(internal::occDbKey(db.view()));  // sortUnique drops repeats
         if (!index.empty()) {
-            index[op.hash] = std::uint32_t(ops.size() - 1);
+            index.set(op.hash, std::uint32_t(ops.size() - 1));
         } else if (ops.size() >= kIndexAfter) {
             for (std::size_t i = 0; i < ops.size(); ++i)
-                index[ops[i].hash] = std::uint32_t(i);
+                index.set(ops[i].hash, std::uint32_t(i));
         }
     }
 
@@ -198,8 +288,8 @@ struct OptimisticTxn::Impl
             std::vector<std::uint64_t>().swap(touched);
         if (written.capacity() > kRetainOps)
             std::vector<std::uint64_t>().swap(written);
-        if (index.bucket_count() > kRetainOps)
-            std::unordered_map<std::uint64_t, std::uint32_t>().swap(index);
+        if (index.capacity() > 2 * kRetainOps)
+            index.release();
     }
 };
 

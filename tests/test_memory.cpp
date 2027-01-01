@@ -472,51 +472,71 @@ TEST(pageTableVisitsOnlyLiveEntriesWhateverItsCapacity)
 TEST(transactionScratchRetentionIsByteBounded)
 {
     internal::TxnImpl txn;
-    txn.dirty.reserve(1u << 18);
-    txn.owned.reserve(65536);
-    txn.pending.reserve(131072);
+    auto& ws = txn.writer();
+    ws.dirty.reserve(1u << 18);
+    ws.owned.reserve(65536);
+    ws.pending.reserve(131072);
     AllocationCounts measured;
     {
         AllocationProbe probe(true, true);
-        txn.releaseResources();
+        ws.releaseScratch(internal::WriterState::kRetainedScratchBytes);
         measured = counts;
     }
     CHECK_EQ(measured.heap, 0u);
     CHECK_EQ(measured.backing, 0u);
-    CHECK_EQ(txn.dirty.retainedBytes(), 0u);
-    const auto retained = txn.owned.capacity() * sizeof(decltype(txn.owned)::value_type) +
-                          txn.pending.capacity() * sizeof(decltype(txn.pending)::value_type);
-    CHECK(retained <= internal::TxnImpl::kRetainedScratchBytes);
+    CHECK_EQ(ws.dirty.retainedBytes(), 0u);
+    const auto retained = ws.owned.capacity() * sizeof(decltype(ws.owned)::value_type) +
+                          ws.pending.capacity() * sizeof(decltype(ws.pending)::value_type);
+    CHECK(retained <= internal::WriterState::kRetainedScratchBytes);
 }
 
 TEST(pageTableGrowthFailurePreservesEntries)
 {
-    for (std::size_t failAt : {1u, 2u}) {
-        internal::PageTable table;
-        internal::Page page{};
-        for (unsigned key = 0; key < 48; ++key)
-            table.set(key, &page);
-        const auto capacity = table.capacity();
-        bool failed = false;
-        {
-            AllocationProbe probe(false, false, failAt);
-            try {
-                table.set(48, &page);
-            } catch (const std::bad_alloc&) {
-                failed = true;
-            }
+#ifdef NOSQL_TEST_WRAP_ALLOCATIONS
+    internal::PageTable table;
+    internal::Page page{};
+    for (unsigned key = 0; key < 48; ++key)
+        table.set(key, &page);
+    const auto capacity = table.capacity();
+    bool failed = false;
+    {
+        AllocationProbe probe(false, true);
+        try {
+            table.set(48, &page);
+        } catch (const Error& e) {
+            failed = e.code() == ErrorCode::OutOfMemory;
         }
-        CHECK(failed);
-        CHECK_EQ(table.capacity(), capacity);
-        CHECK_EQ(table.size(), 48u);
-        for (unsigned key = 0; key < 48; ++key)
-            CHECK(table.find(key) == &page);
-        CHECK(table.find(48) == nullptr);
-        table.set(48, &page);
-        CHECK_EQ(table.size(), 49u);
-        table.clear();
-        CHECK(table.empty());
     }
+    CHECK(failed);
+    CHECK_EQ(table.capacity(), capacity);
+    CHECK_EQ(table.size(), 48u);
+    for (unsigned key = 0; key < 48; ++key)
+        CHECK(table.find(key) == &page);
+    CHECK(table.find(48) == nullptr);
+    table.set(48, &page);
+    CHECK_EQ(table.size(), 49u);
+    table.clear();
+    CHECK(table.empty());
+#else
+    internal::PageTable table;
+    internal::Page page{};
+    for (unsigned key = 0; key < 48; ++key)
+        table.set(key, &page);
+    const auto capacity = table.capacity();
+    bool failed = false;
+    try {
+        table.reserve(std::numeric_limits<std::size_t>::max());
+    } catch (const std::length_error&) {
+        failed = true;
+    }
+    CHECK(failed);
+    CHECK_EQ(table.capacity(), capacity);
+    CHECK_EQ(table.size(), 48u);
+    for (unsigned key = 0; key < 48; ++key)
+        CHECK(table.find(key) == &page);
+    table.clear();
+    CHECK(table.empty());
+#endif
 }
 
 TEST(pageTableUpdatesAtLoadLimitDoNotAllocate)
@@ -552,7 +572,10 @@ TEST(pageTableReserveAllocatesOnlyItsFinalBuffers)
         table.reserve(65536);
         measured = counts;
     }
-    CHECK_EQ(measured.heap, 3u);  // slots, occupancy bitmap, its summary
+    CHECK_EQ(measured.heap, 0u);  // single VM mapping, zero heap allocations
+#ifdef NOSQL_TEST_WRAP_ALLOCATIONS
+    CHECK_EQ(measured.mapped, 1u);
+#endif
     CHECK(table.find(7) == &page);
     {
         AllocationProbe probe(true, true);
@@ -569,6 +592,17 @@ TEST(pageTableReserveAllocatesOnlyItsFinalBuffers)
     CHECK(failed);
     CHECK_EQ(table.size(), 65536u);
     CHECK(table.find(7) == &page);
+}
+
+TEST(structFootprintBudgetsHold)
+{
+    std::printf("    sizes: TxnImpl=%zu DbSlot=%zu PageTable=%zu Db::Range=%zu\n",
+                sizeof(internal::TxnImpl), sizeof(internal::DbSlot), sizeof(internal::PageTable),
+                sizeof(Db::Range));
+    CHECK(sizeof(internal::TxnImpl) <= 1300);
+    CHECK(sizeof(internal::DbSlot) <= 96);
+    CHECK(sizeof(internal::PageTable) <= 64);
+    CHECK(sizeof(Db::Range) <= 48);
 }
 
 int main()

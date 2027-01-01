@@ -18,6 +18,7 @@
 #include <cstdint>
 
 #include "nosql/internal/format.hpp"
+#include "nosql/internal/page_run_list.hpp"
 
 namespace nosql::internal {
 
@@ -77,6 +78,38 @@ void forEachRun(const PageNo* pages, std::size_t n, Fn fn)
     }
 }
 
+/// Bytes sorted, disjoint, maximally coalesced `runs` (covering `totalPages`)
+/// take as runs, padding byte included; 0 when no shorter than the array.
+inline std::size_t freeRunsBytesFromRuns(const PageRun* runs, std::size_t nRuns,
+                                         std::size_t totalPages) noexcept
+{
+    std::size_t bytes = varintBytes(nRuns);
+    PageNo end = 0;
+    for (std::size_t i = 0; i < nRuns; ++i) {
+        bytes += varintBytes(runs[i].first - end) + varintBytes(runs[i].count - 1);
+        end = runs[i].first + runs[i].count;
+    }
+    if (bytes % sizeof(PageNo) == 0)
+        ++bytes;
+    return bytes < totalPages * sizeof(PageNo) ? bytes : 0;
+}
+
+/// Writes sorted, disjoint, maximally coalesced `runs` as varint runs into
+/// the `size` bytes at `out`, size being freeRunsBytesFromRuns() of them.
+inline void writeFreeRunsFromRuns(std::byte* out, std::size_t size, const PageRun* runs,
+                                  std::size_t nRuns) noexcept
+{
+    std::byte* at = putVarint(out, nRuns);
+    PageNo end = 0;
+    for (std::size_t i = 0; i < nRuns; ++i) {
+        at = putVarint(at, runs[i].first - end);
+        at = putVarint(at, runs[i].count - 1);
+        end = runs[i].first + runs[i].count;
+    }
+    if (at < out + size)
+        *at = std::byte(0);  // the padding byte
+}
+
 /// Bytes sorted, distinct `pages` take as runs, the padding byte included;
 /// 0 when that is no shorter than the array.
 inline std::size_t freeRunsBytes(const PageNo* pages, std::size_t n) noexcept
@@ -112,11 +145,11 @@ inline void writeFreeRuns(std::byte* out, std::size_t size, const PageNo* pages,
         *at = std::byte(0);  // the padding byte
 }
 
-/// Calls fn(page) for each page chunk value `v` lists, in either form, and
-/// returns how many; false if `v` is neither form or lists more than `limit`
-/// pages, before calling fn for any of them.
+/// Calls fn(first, length) for each run chunk value `v` lists, in either form,
+/// and sets `count` to the total number of pages; false if `v` is neither form
+/// or lists more than `limit` pages, before calling fn for any of them.
 template <class Fn>
-bool forEachFreePage(Slice v, std::size_t limit, std::size_t& count, Fn fn)
+bool forEachFreeRun(Slice v, std::size_t limit, std::size_t& count, Fn fn)
 {
     const std::byte* const begin = v.data();
     const std::byte* const end = begin + v.size();
@@ -124,8 +157,16 @@ bool forEachFreePage(Slice v, std::size_t limit, std::size_t& count, Fn fn)
         count = v.size() / sizeof(PageNo);
         if (count > limit)
             return false;
-        for (std::size_t i = 0; i < count; ++i)
-            fn(readLittle<PageNo>(begin + i * sizeof(PageNo)));
+        std::size_t i = 0;
+        while (i < count) {
+            const PageNo start = readLittle<PageNo>(begin + i * sizeof(PageNo));
+            std::uint64_t len = 1;
+            while (i + len < count &&
+                   readLittle<PageNo>(begin + (i + len) * sizeof(PageNo)) == start + len)
+                ++len;
+            fn(start, len);
+            i += std::size_t(len);
+        }
         return true;
     }
     // Runs: checked whole first, so a bad chunk hands out no page.
@@ -146,8 +187,7 @@ bool forEachFreePage(Slice v, std::size_t limit, std::size_t& count, Fn fn)
                 return false;
             page += gap;
             if (apply)
-                for (std::uint64_t k = 0; k <= length; ++k)
-                    fn(page + k);
+                fn(page, length + 1);
             page += length + 1;
             total += length + 1;
         }
@@ -160,6 +200,18 @@ bool forEachFreePage(Slice v, std::size_t limit, std::size_t& count, Fn fn)
         count = std::size_t(total);
     }
     return true;
+}
+
+/// Calls fn(page) for each page chunk value `v` lists, in either form, and
+/// returns how many; false if `v` is neither form or lists more than `limit`
+/// pages, before calling fn for any of them.
+template <class Fn>
+bool forEachFreePage(Slice v, std::size_t limit, std::size_t& count, Fn fn)
+{
+    return forEachFreeRun(v, limit, count, [&](PageNo first, std::uint64_t len) {
+        for (std::uint64_t k = 0; k < len; ++k)
+            fn(first + k);
+    });
 }
 
 }  // namespace nosql::internal

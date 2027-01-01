@@ -2,7 +2,7 @@
 
 An embedded, ACID key/value store in C++17. It keeps everything in one file and needs no write-ahead log.
 
-On one Apple M4 Pro core it reads 1.3 million random keys each second and scans 80 million entries each second.
+On one Apple M4 Pro core it reads 1.4 million random keys each second and scans 127 million entries each second.
 Every page is checksummed. Eight readers beside a committing writer reach 8.7 million lookups each second.
 [Numbers](#numbers) lists the full results and the commands that produce them.
 
@@ -702,19 +702,21 @@ except the durable commit.
 
 | workload | result |
 |---|---:|
-| random get, one transaction | 0.77 µs · 1.3M/s |
-| random get, with the read cache | 0.38 µs · 2.7M/s |
-| missing key, with the read cache | 73 ns · 13.8M/s |
-| ordered scan | 12.6 ns per entry · 80M entries/s · 8.6 GiB/s |
-| bulk load, one transaction | 84 ns per entry · 11.9M/s · 1.1 GiB/s |
-| random insert, 1,000 per commit | 1.1 µs · 900k/s |
-| commit of one put | 1.9 µs · 525k commits/s |
-| durable commit of one put (`Safe`, drive cache flushed) | 3.0 ms · 333 commits/s |
-| read of a 64 KiB value | 2.1 µs · 29 GiB/s |
+| random get, one transaction | 0.71 µs · 1.4M/s |
+| random get, with the read cache | 0.33 µs · 3.0M/s |
+| missing key, with the read cache | 46 ns · 22.0M/s |
+| ordered scan | 7.9 ns per entry · 127M entries/s · 13.7 GiB/s |
+| ordered scan (cursor) | 11.7 ns per entry · 85M entries/s · 9.2 GiB/s |
+| 100-entry range, transaction each | 2.1 µs · 483k ranges/s · 5.2 GiB/s |
+| bulk load, one transaction | 82 ns per entry · 12.1M/s · 1.1 GiB/s |
+| random insert, 1,000 per commit | 0.96 µs · 1.0M/s |
+| commit of one put | 1.9 µs · 522k commits/s |
+| durable commit of one put (`Safe`, drive cache flushed) | 2.8 ms · 358 commits/s |
+| read of a 64 KiB value | 2.0 µs · 31 GiB/s |
 | 8 readers beside a committing writer | 115 ns per lookup · 8.7M lookups/s |
-| 4 readers beside a committing writer, with the read cache | 101 ns per lookup · 9.9M lookups/s |
-| optimistic transactions, 8 threads, 50 µs of work each | 119k txn/s · 6.2x one writer slot |
-| page checksum (XXH3-64, NEON) | 4 KiB in 101 ns · 38 GiB/s |
+| 4 readers beside a committing writer, with the read cache | 95 ns per lookup · 10.6M lookups/s |
+| optimistic transactions, 8 threads, 50 µs of work each | 116k txn/s · 6.1x one writer slot |
+| page checksum (XXH3-64, NEON) | 4 KiB in 97 ns · 39 GiB/s |
 
 Page verification is most of the cost of a point lookup. The opt-in read cache
 (`cacheReadChecksums()`, `--cache`) skips it for pages the process already checked.
@@ -734,6 +736,7 @@ On Linux, pin a run to one core with `taskset -c 2`. Readers need their own core
 ./build/benchmarks/bench_kv --sync safe --only commit
 ./build/benchmarks/bench_kv --threads 8 --only readers
 ./build/benchmarks/bench_optimistic
+./build/benchmarks/bench_checksum
 ```
 
 The example targets are named `example_<name>`; the binaries are `bench`, `baseline`, `mq` and so on.
@@ -757,14 +760,17 @@ past the budget a buffer's memory goes back to the OS and an empty slab is
 unmapped. One large transaction therefore leaves `bufferCache` behind, not a
 heap full of freed page-sized blocks.
 
-Transaction scratch retains up to 2 MiB of container capacity per transaction,
-including its dirty-page table, whose occupancy bitmap keeps visiting and
-clearing it proportional to the pages a transaction actually dirtied rather than
-to the capacity an earlier bulk load grew it to. Capacity exceeding that budget
-is released. Public cursors are recycled through a small per-thread pool, so a
-range scan or a join's inner probe allocates no cursor object. The pool holds at most 8 transactions; active or
-externally retained transaction handles can add further objects. Named-database
-slots, arena chunks, public cursors and queue objects are separate allocations.
+Writer scratch is detached from read transactions into a two-entry writer pool
+and retains up to 2 MiB of container capacity per writer state, including its
+dirty-page table, which lives in a single OS-mapped region off the C++ heap
+(untouched slots never fault into RSS) and whose occupancy bitmap keeps visiting
+and clearing it proportional to the pages a transaction actually dirtied rather
+than to the capacity an earlier bulk load grew it to. Capacity exceeding that
+budget is released. Public cursors are recycled through a small per-thread pool,
+so a range scan or a join's inner probe allocates no cursor object. The pool
+holds at most 8 transactions; active or externally retained transaction handles
+can add further objects. Named-database slots, arena chunks, public cursors and
+queue objects are separate allocations.
 
 Updating an existing dirty-page entry never grows its table, even at the load
 limit. Reserving a large table allocates its final slot array and bitmap once,
@@ -778,8 +784,11 @@ allocation and direct free/unmap calls over 1,000 warmed 256 KiB overwrite/read
 transactions, and over 12 warmed batches of 8,192 records (`tests/test_memory.cpp`
 prints `new=0 backing=0 frees=0` for both), and `tests/test_alloc_budget.cpp`
 asserts zero heap allocations per warm write and read transaction under `None`,
-`Lazy` and `Safe`. These are specific steady-state regressions, not a promise
-that every workload or the whole process is allocation-free.
+`Lazy` and `Safe`, as well as warm long-key `Db::Range` queries, 100-write
+optimistic transactions, direct and group-commit `MessageQueue` traffic, and
+`BlobStorage` `put`/`findMany` buffer reuse. These are specific steady-state
+regressions, not a promise that every workload or the whole process is
+allocation-free.
 
 `Env::Options::dirtyLimit(bytes)` defaults to 256 MiB of active dirty buffers
 (zero disables the limit); `bufferCache(bytes)` separately limits idle buffer

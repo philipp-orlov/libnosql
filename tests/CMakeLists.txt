@@ -1,5 +1,9 @@
 add_library(nosql_testmain STATIC test_main.cpp)
 target_link_libraries(nosql_testmain PUBLIC nosql)
+target_compile_definitions(nosql_testmain PUBLIC
+    $<$<BOOL:${NOSQL_WITH_BLOB}>:NOSQL_HAS_BLOB=1>
+    $<$<BOOL:${NOSQL_WITH_MQ}>:NOSQL_HAS_MQ=1>
+    $<$<BOOL:${NOSQL_WITH_REPLICATION}>:NOSQL_HAS_REPLICATION=1>)
 
 # name:file pairs; the ctest name stays a single lowercased word (e.g. "mqsteady")
 # even where the snake_case source file needs an underscore ("test_mq_steady.cpp").
@@ -61,3 +65,9 @@ add_test(NAME installed_consumer
          COMMAND ${CMAKE_COMMAND} -DBUILD_DIR=${CMAKE_BINARY_DIR} -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
                  -DWORK_DIR=${CMAKE_BINARY_DIR}/installed-consumer -P ${CMAKE_CURRENT_SOURCE_DIR}/installed_consumer.cmake)
 set_tests_properties(installed_consumer PROPERTIES TIMEOUT 600)
+
+if(NOT WIN32 AND EXISTS "${NOSQL_LIBCORE_DIR}/buildkit/scripts/check_no_dups.sh")
+    add_test(NAME no_dups
+             COMMAND bash "${NOSQL_LIBCORE_DIR}/buildkit/scripts/check_no_dups.sh"
+                     "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/src")
+endif()

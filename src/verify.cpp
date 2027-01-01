@@ -25,6 +25,7 @@ struct Checker
     std::size_t ps;
     std::vector<std::uint64_t> seen;
     std::vector<std::pair<std::string, Tree>> named;
+    std::vector<std::pair<std::size_t, std::size_t>> spansScratch;
     bool catalog = false;
 
     [[noreturn]] void bad(const std::string& what, PageNo p)
@@ -72,7 +73,7 @@ struct Checker
             bad("slot/data boundaries out of range", p->pgno);
         if (std::size_t(p->lower) != kPageHdr + std::size_t(p->nkeys) * 2)
             bad("slot count disagrees with the low-water mark", p->pgno);
-        std::vector<std::pair<std::size_t, std::size_t>> spans;
+        spansScratch.clear();
         for (unsigned i = 0; i < p->nkeys; ++i) {
             const std::uint16_t off = slots(p)[i];
             if (off < pageUpper(p) || off > top || top - off < sizeof(LeafNode) || off % 4 != 0)
@@ -81,11 +82,11 @@ struct Checker
                 bad("node runs past the end of the page", p->pgno);
             if (plen + nodeKey(p, i).size() > maxKeySize(ps))
                 bad("key exceeds page limit", p->pgno);
-            spans.emplace_back(off, off + nodeSize(p, i));
+            spansScratch.emplace_back(off, off + nodeSize(p, i));
         }
-        std::sort(spans.begin(), spans.end());
-        for (std::size_t index = 1; index < spans.size(); ++index)
-            if (spans[index - 1].second > spans[index].first)
+        std::sort(spansScratch.begin(), spansScratch.end());
+        for (std::size_t index = 1; index < spansScratch.size(); ++index)
+            if (spansScratch[index - 1].second > spansScratch[index].first)
                 bad("overlapping node bodies", p->pgno);
     }
 
@@ -123,12 +124,18 @@ struct Checker
         const unsigned firstReal = isBranch(p) ? 1u : 0u;
         if (isBranch(p) && p->nkeys && nodeKey(p, 0).size() != 0)
             bad("branch slot 0 is not an empty -infinity placeholder", pgno);
-        std::vector<std::string> keys(p->nkeys);
-        for (unsigned i = 0; i < p->nkeys; ++i)
-            keys[i] = wholeKey(p, i);
-        for (unsigned i = firstReal + 1; i < p->nkeys; ++i)
-            if (cmp(Slice(keys[i - 1]), Slice(keys[i])) >= 0)
-                bad("keys are not strictly increasing within the page", pgno);
+        if (p->flags & P_SHARED) {
+            std::vector<std::string> keys(p->nkeys);
+            for (unsigned i = 0; i < p->nkeys; ++i)
+                keys[i] = wholeKey(p, i);
+            for (unsigned i = firstReal + 1; i < p->nkeys; ++i)
+                if (cmp(Slice(keys[i - 1]), Slice(keys[i])) >= 0)
+                    bad("keys are not strictly increasing within the page", pgno);
+        } else {
+            for (unsigned i = firstReal + 1; i < p->nkeys; ++i)
+                if (cmp(nodeKey(p, i - 1), nodeKey(p, i)) >= 0)
+                    bad("keys are not strictly increasing within the page", pgno);
+        }
 
         Span span;
         if (isLeaf(p)) {
@@ -136,8 +143,8 @@ struct Checker
                 bad("leaf depth differs from tree descriptor", pgno);
             ++leafPages;
             if (p->nkeys) {
-                span.lo = keys[0];
-                span.hi = keys[p->nkeys - 1];
+                span.lo = wholeKey(p, 0);
+                span.hi = wholeKey(p, p->nkeys - 1);
             }
             span.entries = p->nkeys;
             for (unsigned i = 0; i < p->nkeys; ++i) {
@@ -185,10 +192,24 @@ struct Checker
 
             // Slot 0 is the -infinity placeholder and is never compared, so only
             // slots >= 1 have to bound their subtree from below.
-            if (i >= 1 && cmp(Slice(sub.lo), Slice(keys[i])) < 0)
-                bad("subtree holds a key below its separator", pgno);
-            if (i + 1 < p->nkeys && cmp(Slice(sub.hi), Slice(keys[i + 1])) >= 0)
-                bad("subtree holds a key at or above the next separator", pgno);
+            if (i >= 1) {
+                if (p->flags & P_SHARED) {
+                    const std::string sep = wholeKey(p, i);
+                    if (cmp(Slice(sub.lo), Slice(sep)) < 0)
+                        bad("subtree holds a key below its separator", pgno);
+                } else if (cmp(Slice(sub.lo), nodeKey(p, i)) < 0) {
+                    bad("subtree holds a key below its separator", pgno);
+                }
+            }
+            if (i + 1 < p->nkeys) {
+                if (p->flags & P_SHARED) {
+                    const std::string nextSep = wholeKey(p, i + 1);
+                    if (cmp(Slice(sub.hi), Slice(nextSep)) >= 0)
+                        bad("subtree holds a key at or above the next separator", pgno);
+                } else if (cmp(Slice(sub.hi), nodeKey(p, i + 1)) >= 0) {
+                    bad("subtree holds a key at or above the next separator", pgno);
+                }
+            }
 
             if (first) {
                 span.lo = sub.lo;
@@ -235,7 +256,7 @@ void checkIntegrity(Txn& t)
     if (!impl || impl->finished)
         throw Error(ErrorCode::BadTransaction, "transaction is not usable");
 
-    Checker c{impl, impl->pageSize(), std::vector<std::uint64_t>((impl->lastPgno + 64) / 64), {}, false};
+    Checker c{impl, impl->pageSize(), std::vector<std::uint64_t>((impl->lastPgno + 64) / 64), {}, {}, false};
     c.claim(0, 2);
     c.checkTree(impl->dbs[kFreeDbi].tree, "free list");
     c.checkTree(impl->dbs[kMainDbi].tree, "main tree");
@@ -277,9 +298,11 @@ void checkIntegrity(Txn& t)
         if (k.size() != kFreeKeyBytes)
             throw Error(ErrorCode::Corrupted, "invalid free-list key length");
         const TxnImpl::GcKey key(freeKeyTxn(k), freeKeyChunk(k));
-        const auto& consumedKeys = impl->root()->consumed;
-        if (std::find(consumedKeys.begin(), consumedKeys.end(), key) != consumedKeys.end())
-            continue;
+        if (impl->root()->w) {
+            const auto& consumedKeys = impl->root()->w->consumed;
+            if (std::find(consumedKeys.begin(), consumedKeys.end(), key) != consumedKeys.end())
+                continue;
+        }
         std::size_t n = 0;
         if (!forEachFreePage(cursorValue(fc), freeChunkLimit(impl->pageSize()), n,
                              [&](PageNo page) { c.claim(page); }))

@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "nosql/replication.hpp"
+#include "base/hash.hpp"
 #include "nosql/internal/atomic_file.hpp"
 #include "nosql/internal/checksum.hpp"
 
@@ -98,27 +99,15 @@ void ShipWriter::pruneOld() noexcept
     }
 }
 
-void ShipWriter::append(const void* p, std::size_t n)
+void ShipWriter::flushSpans(std::uint64_t& spanBytes)
 {
-    const auto* bytes = static_cast<const std::byte*>(p);
-    checksum_.update(bytes, n);
-    constexpr std::size_t capacity = 64u << 10;
-    buf_.reserve(capacity);
-    while (n != 0) {
-        const std::size_t count = std::min(n, capacity - buf_.size());
-        buf_.insert(buf_.end(), bytes, bytes + count);
-        bytes += count;
-        n -= count;
-        if (buf_.size() == capacity)
-            flushBuffer();
-    }
-}
-
-void ShipWriter::flushBuffer()
-{
-    os::writeAt(fd_, offset_, buf_.data(), buf_.size());
-    offset_ += buf_.size();
-    buf_.clear();
+    if (spans_.empty())
+        return;
+    os::writeAtV(fd_, offset_, spans_.data(), unsigned(spans_.size()));
+    offset_ += spanBytes;
+    spanBytes = 0;
+    spans_.clear();
+    records_.clear();
 }
 
 void ShipWriter::capture(const Meta& meta, const std::vector<std::pair<PageNo, PageNo>>& runs,
@@ -135,23 +124,44 @@ void ShipWriter::capture(const Meta& meta, const std::vector<std::pair<PageNo, P
         for (const auto& [a, b] : runs)
             pageCount += b - a + 1;
 
-        buf_.clear();
         checksum_.reset();
+        spans_.clear();
+        records_.clear();
+        constexpr std::size_t kMaxSpans = 512;
+        if (records_.capacity() < kMaxSpans / 2)
+            records_.reserve(kMaxSpans / 2);
+        if (spans_.capacity() < kMaxSpans + 2)
+            spans_.reserve(kMaxSpans + 2);
+
         const auto entryOffset = offset_;
         const SegmentEntry entry{meta.txnid, pageCount, segmentEntryBytes(pageCount, pageSize_)};
-        append(&entry, sizeof entry);
+        std::uint64_t spanBytes = 0;
+        checksum_.update(&entry, sizeof entry);
+        spans_.push_back({&entry, sizeof entry});
+        spanBytes += sizeof entry;
+
         for (const auto& [a, b] : runs) {
             for (PageNo p = a; p <= b; ++p) {
                 const std::byte* image = mapBase + p * pageSize_;
-                const PageRecord rec{p, std::uint32_t(pageSize_), 0, checksum64(image, pageSize_)};
-                append(&rec, sizeof rec);
-                append(image, pageSize_);
+                records_.push_back(
+                    PageRecord{p, std::uint32_t(pageSize_), 0, checksum64(image, pageSize_)});
+                const PageRecord& rec = records_.back();
+                checksum_.update(&rec, sizeof rec);
+                checksum_.update(image, pageSize_);
+                spans_.push_back({&rec, sizeof rec});
+                spans_.push_back({image, pageSize_});
+                spanBytes += sizeof rec + pageSize_;
+                if (spans_.size() >= kMaxSpans)
+                    flushSpans(spanBytes);
             }
         }
-        append(&meta, sizeof meta);
+        checksum_.update(&meta, sizeof meta);
         const Little<std::uint64_t> checksum = checksum_.digest();
-        append(&checksum, sizeof checksum);
-        flushBuffer();
+        spans_.push_back({&meta, sizeof meta});
+        spans_.push_back({&checksum, sizeof checksum});
+        spanBytes += sizeof meta + sizeof checksum;
+        flushSpans(spanBytes);
+
         SegmentIndexRecord index{};
         index.offset = entryOffset;
         index.pageCount = pageCount;
@@ -458,21 +468,13 @@ ShipStatus ShipLog::extract(const Checkpoint& base, const std::filesystem::path&
                         std::to_string(oldest) + ".." + std::to_string(newest));
     const TxnId target = through != 0 ? through : newest;
 
-    // Coalesce: last writer of each page wins. Sound only because the bundle
-    // applies as a unit and publishes no intermediate meta.
-    internal::AtomicFile indexFile(bundle.string() + ".index");
-    indexFile.close();
-    Env index = Env::configure().sync(Durability::None).dirtyLimit(memoryBytes)
-        .bufferCache(memoryBytes / 4).open(indexFile.path());
-    Txn indexWriter = index.writeTxn();
-    Db positions = indexWriter.db("pages", DbFlags::Create | DbFlags::IntegerKey);
-    const std::size_t batchSize = std::max<std::size_t>(1, memoryBytes / (pageSize * 32));
-    std::size_t staged = 0;
-    struct Position { internal::Little<std::uint64_t> segment, offset; };
+    // Locate the target commit up front so pages dropped by a later shrink
+    // (> targetMeta.lastPgno) are skipped during coalescing, and count raw
+    // page records to pick between the off-heap fast path and disk spill.
     const Segment* targetSeg = nullptr;
     std::uint64_t targetMetaAt = 0;
-    for (std::size_t segmentIndex = 0; segmentIndex < segs.size(); ++segmentIndex) {
-        const Segment& s = segs[segmentIndex];
+    std::uint64_t rawPages = 0;
+    for (const Segment& s : segs) {
         for (const Entry& e : s.entries) {
             if (e.txnid == base.txnid && base.metaChecksum != 0) {
                 Meta m{};
@@ -484,24 +486,7 @@ ShipStatus ShipLog::extract(const Checkpoint& base, const std::filesystem::path&
             }
             if (e.txnid <= base.txnid || e.txnid > target)
                 continue;
-            verifyFrame(s, e);
-            std::uint64_t off = e.recordsAt;
-            for (std::uint64_t i = 0; i < e.pageCount; ++i) {
-                PageRecord rec{};
-                os::readAt(s.file, off, &rec, sizeof rec);
-                if (rec.byteLength != pageSize || rec.reserved != 0 || off > e.metaAt ||
-                    sizeof rec + std::uint64_t(pageSize) > e.metaAt - off)
-                    throw Error(ErrorCode::Corrupted, "invalid segment page record");
-                const Position position{segmentIndex, off};
-                positions.put(Slice::ref(rec.pgno), Slice::ref(position));
-                if (++staged == batchSize) {
-                    indexWriter.commit();
-                    indexWriter = index.writeTxn();
-                    positions = indexWriter.db("pages");
-                    staged = 0;
-                }
-                off += sizeof rec + rec.byteLength;
-            }
+            rawPages += e.pageCount;
             if (e.txnid == target) {
                 targetSeg = &s;
                 targetMetaAt = e.metaAt;
@@ -510,10 +495,190 @@ ShipStatus ShipLog::extract(const Checkpoint& base, const std::filesystem::path&
     }
     if (targetSeg == nullptr)
         return ShipStatus::NeedBase;
-    indexWriter.commit();
 
     Meta targetMeta{};
     os::readAt(targetSeg->file, targetMetaAt, &targetMeta, sizeof targetMeta);
+
+    struct CoalesceSlot
+    {
+        std::uint64_t pgnoPlusOne;  ///< 0 = empty slot
+        std::uint64_t seg;
+        std::uint64_t offset;
+    };
+    const std::uint64_t uniqueBound =
+        std::min<std::uint64_t>(rawPages, std::uint64_t(targetMeta.lastPgno) + 1);
+    std::size_t tableCap = 16;
+    bool useInMemory = uniqueBound <= memoryBytes / sizeof(CoalesceSlot) / 2;
+    if (useInMemory) {
+        while (tableCap < std::size_t(uniqueBound) * 2) {
+            if (tableCap > (std::size_t(1) << 62)) {
+                useInMemory = false;
+                break;
+            }
+            tableCap *= 2;
+        }
+        if (tableCap > memoryBytes / sizeof(CoalesceSlot))
+            useInMemory = false;
+    }
+
+    const auto writeBundleHeader = [&](os::FileHandle out, std::uint64_t kept,
+                                       Checksum64& checksum, internal::BundleHeader& h,
+                                       internal::BundleIdentity& identity) {
+        std::memcpy(h.magic, kBundleMagic, sizeof h.magic);
+        h.version = kReplicationVersion;
+        h.pageSize = pageSize;
+        h.baseTxnid = base.txnid;
+        h.baseMetaChecksum = base.metaChecksum;
+        h.targetTxnid = target;
+        h.pageCount = kept;
+        identity = {base.storeId, base.commitId};
+        os::writeAt(out, sizeof h, &identity, sizeof identity);
+        checksum.update(&h, sizeof h);
+        checksum.update(&identity, sizeof identity);
+    };
+
+    const auto writePageAt = [&](os::FileHandle out, std::uint64_t& off, Checksum64& checksum,
+                                 const Segment& segment, std::uint64_t recOff, PageNo expectPgno,
+                                 std::vector<std::byte>& image) {
+        PageRecord rec{};
+        os::readAt(segment.file, recOff, &rec, sizeof rec);
+        if (rec.pgno != expectPgno)
+            throw Error(ErrorCode::Corrupted, "segment page changed during coalescing");
+        os::readAt(segment.file, recOff + sizeof rec, image.data(), image.size());
+        checksum.update(&rec, sizeof rec);
+        checksum.update(image.data(), image.size());
+        const os::Span parts[2] = {{&rec, sizeof rec}, {image.data(), image.size()}};
+        os::writeAtV(out, off, parts, 2);
+        off += sizeof rec + image.size();
+    };
+
+    if (useInMemory) {
+        const std::size_t mapBytes = tableCap * sizeof(CoalesceSlot);
+        auto* table = static_cast<CoalesceSlot*>(os::mapMemory(mapBytes));
+        struct TableGuard
+        {
+            void* p;
+            std::size_t bytes;
+            ~TableGuard() { os::unmapMemory(p, bytes); }
+        } guard{table, mapBytes};
+
+        const std::size_t mask = tableCap - 1;
+        std::size_t kept = 0;
+        // Reverse order (newest to oldest): first writer seen for each page wins.
+        for (std::size_t segmentIndex = segs.size(); segmentIndex-- > 0;) {
+            const Segment& s = segs[segmentIndex];
+            for (std::size_t ei = s.entries.size(); ei-- > 0;) {
+                const Entry& e = s.entries[ei];
+                if (e.txnid <= base.txnid || e.txnid > target)
+                    continue;
+                verifyFrame(s, e);
+                std::uint64_t off = e.recordsAt;
+                for (std::uint64_t i = 0; i < e.pageCount; ++i) {
+                    PageRecord rec{};
+                    os::readAt(s.file, off, &rec, sizeof rec);
+                    if (rec.byteLength != pageSize || rec.reserved != 0 || off > e.metaAt ||
+                        sizeof rec + std::uint64_t(pageSize) > e.metaAt - off)
+                        throw Error(ErrorCode::Corrupted, "invalid segment page record");
+                    if (rec.pgno <= targetMeta.lastPgno) {
+                        const std::uint64_t key = rec.pgno + 1;
+                        std::size_t slot = std::size_t(key * base::kGoldenRatio64) & mask;
+                        for (;;) {
+                            CoalesceSlot& cs = table[slot];
+                            if (cs.pgnoPlusOne == 0) {
+                                cs.pgnoPlusOne = key;
+                                cs.seg = segmentIndex;
+                                cs.offset = off;
+                                ++kept;
+                                break;
+                            }
+                            if (cs.pgnoPlusOne == key)
+                                break;
+                            slot = (slot + 1) & mask;
+                        }
+                    }
+                    off += sizeof rec + rec.byteLength;
+                }
+            }
+        }
+
+        std::size_t w = 0;
+        for (std::size_t i = 0; i < tableCap; ++i)
+            if (table[i].pgnoPlusOne != 0)
+                table[w++] = table[i];
+        std::sort(table, table + w, [](const CoalesceSlot& a, const CoalesceSlot& b) {
+            return a.pgnoPlusOne < b.pgnoPlusOne;
+        });
+
+        internal::AtomicFile output(bundle);
+        {
+            const os::FileHandle out = output.fd();
+            internal::BundleHeader h{};
+            internal::BundleIdentity identity{};
+            Checksum64 checksum;
+            writeBundleHeader(out, kept, checksum, h, identity);
+            std::uint64_t off = sizeof h + sizeof identity;
+            std::vector<std::byte> image(pageSize);
+            for (std::size_t i = 0; i < w; ++i) {
+                const CoalesceSlot& cs = table[i];
+                writePageAt(out, off, checksum, segs[std::size_t(cs.seg)], cs.offset,
+                            cs.pgnoPlusOne - 1, image);
+            }
+            os::writeAt(out, off, &targetMeta, sizeof targetMeta);
+            checksum.update(&targetMeta, sizeof targetMeta);
+            h.payloadChecksum = checksum.digest();
+            os::writeAt(out, 0, &h, sizeof h);
+        }
+        output.publish();
+        return ShipStatus::Ok;
+    }
+
+    // Disk-spill fallback for bounded small memory budgets: walk newest to oldest
+    // with InsertUnique so hot pages are inserted once.
+    internal::AtomicFile indexFile(bundle.string() + ".index");
+    indexFile.close();
+    const std::uint64_t maxIndexSize =
+        std::max<std::uint64_t>(64u << 20, std::uint64_t(memoryBytes) * 64);
+    Env index = Env::configure()
+                    .maxSize(maxIndexSize)
+                    .sync(Durability::None)
+                    .dirtyLimit(memoryBytes)
+                    .bufferCache(memoryBytes / 4)
+                    .open(indexFile.path());
+    Txn indexWriter = index.writeTxn();
+    Db positions = indexWriter.db("pages", DbFlags::Create | DbFlags::IntegerKey);
+    const std::size_t batchSize = std::max<std::size_t>(1, memoryBytes / (pageSize * 32));
+    std::size_t staged = 0;
+    struct Position { internal::Little<std::uint64_t> segment, offset; };
+    for (std::size_t segmentIndex = segs.size(); segmentIndex-- > 0;) {
+        const Segment& s = segs[segmentIndex];
+        for (std::size_t ei = s.entries.size(); ei-- > 0;) {
+            const Entry& e = s.entries[ei];
+            if (e.txnid <= base.txnid || e.txnid > target)
+                continue;
+            verifyFrame(s, e);
+            std::uint64_t off = e.recordsAt;
+            for (std::uint64_t i = 0; i < e.pageCount; ++i) {
+                PageRecord rec{};
+                os::readAt(s.file, off, &rec, sizeof rec);
+                if (rec.byteLength != pageSize || rec.reserved != 0 || off > e.metaAt ||
+                    sizeof rec + std::uint64_t(pageSize) > e.metaAt - off)
+                    throw Error(ErrorCode::Corrupted, "invalid segment page record");
+                if (rec.pgno <= targetMeta.lastPgno) {
+                    const Position position{segmentIndex, off};
+                    if (positions.put(Slice::ref(rec.pgno), Slice::ref(position),
+                                      PutMode::InsertUnique) &&
+                        ++staged == batchSize) {
+                        indexWriter.commit();
+                        indexWriter = index.writeTxn();
+                        positions = indexWriter.db("pages");
+                        staged = 0;
+                    }
+                }
+                off += sizeof rec + rec.byteLength;
+            }
+        }
+    }
+    indexWriter.commit();
 
     Txn indexReader = index.readTxn();
     Db ordered = indexReader.db("pages");
@@ -521,48 +686,17 @@ ShipStatus ShipLog::extract(const Checkpoint& base, const std::filesystem::path&
     internal::AtomicFile output(bundle);
     {
         const os::FileHandle out = output.fd();
-
+        const std::uint64_t kept = ordered.count();
         internal::BundleHeader h{};
-        std::memcpy(h.magic, kBundleMagic, sizeof h.magic);
-        h.version = kReplicationVersion;
-        h.pageSize = pageSize;
-        h.baseTxnid = base.txnid;
-        h.baseMetaChecksum = base.metaChecksum;
-        h.targetTxnid = target;
-        // A shrink inside the range leaves pages above the target's end: not part of the
-        // target store, and applyBundle rejects any page past its lastPgno. Pages are in order.
-        std::uint64_t kept = 0;
-        for (auto [key, value] : ordered.all()) {
-            (void)value;
-            if (internal::readLittle<PageNo>(key.data()) > targetMeta.lastPgno)
-                break;
-            ++kept;
-        }
-        h.pageCount = kept;
-
-        internal::BundleIdentity identity{base.storeId, base.commitId};
-        os::writeAt(out, sizeof h, &identity, sizeof identity);
-        std::uint64_t off = sizeof h + sizeof identity;
+        internal::BundleIdentity identity{};
         Checksum64 checksum;
-        checksum.update(&h, sizeof h);
-        checksum.update(&identity, sizeof identity);
+        writeBundleHeader(out, kept, checksum, h, identity);
+        std::uint64_t off = sizeof h + sizeof identity;
         std::vector<std::byte> image(pageSize);
-        std::uint64_t written = 0;
         for (auto [key, value] : ordered.all()) {
-            if (written++ == kept)
-                break;
             const auto where = value.as<Position>();
-            const auto& segment = segs[std::size_t(where.segment)];
-            PageRecord rec{};
-            os::readAt(segment.file, where.offset, &rec, sizeof rec);
-            if (rec.pgno != internal::readLittle<PageNo>(key.data()))
-                throw Error(ErrorCode::Corrupted, "segment page changed during coalescing");
-            os::readAt(segment.file, where.offset + sizeof rec, image.data(), image.size());
-            checksum.update(&rec, sizeof rec);
-            checksum.update(image.data(), image.size());
-            const os::Span parts[2] = {{&rec, sizeof rec}, {image.data(), image.size()}};
-            os::writeAtV(out, off, parts, 2);
-            off += sizeof rec + image.size();
+            writePageAt(out, off, checksum, segs[std::size_t(where.segment)], where.offset,
+                        internal::readLittle<PageNo>(key.data()), image);
         }
         os::writeAt(out, off, &targetMeta, sizeof targetMeta);
         checksum.update(&targetMeta, sizeof targetMeta);

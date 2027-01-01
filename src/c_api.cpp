@@ -30,6 +30,45 @@ struct nosql_cursor
 
 namespace {
 
+template <class T, std::size_t Cap = 16>
+struct HandlePool
+{
+    T* items[Cap] = {};
+    std::size_t count = 0;
+    ~HandlePool()
+    {
+        for (std::size_t i = 0; i < count; ++i)
+            delete items[i];
+    }
+    T* take() { return count ? items[--count] : new T{}; }
+    void give(T* p) noexcept
+    {
+        if (!p)
+            return;
+        *p = T{};
+        if (count < Cap)
+            items[count++] = p;
+        else
+            delete p;
+    }
+};
+
+HandlePool<nosql_txn>& txnPool()
+{
+    thread_local HandlePool<nosql_txn> pool;
+    return pool;
+}
+HandlePool<nosql_db>& dbPool()
+{
+    thread_local HandlePool<nosql_db> pool;
+    return pool;
+}
+HandlePool<nosql_cursor>& cursorHandlePool()
+{
+    thread_local HandlePool<nosql_cursor> pool;
+    return pool;
+}
+
 thread_local std::string lastError;
 
 int fail(nosql::ErrorCode code, const char* what)
@@ -169,7 +208,13 @@ int nosql_compact(const char* src, const char* dst)
 int nosql_txn_begin_write(nosql_env* env, int64_t timeout_ms, nosql_txn** out)
 {
     return guarded([&] {
-        *out = new nosql_txn{timeout_ms < 0 ? env->env.writeTxn() : env->env.writeTxn(std::chrono::milliseconds(std::min<int64_t>(timeout_ms, int64_t(24) * 3600 * 1000 * 365)))};
+        nosql::Txn t = timeout_ms < 0
+                           ? env->env.writeTxn()
+                           : env->env.writeTxn(std::chrono::milliseconds(
+                                 std::min<int64_t>(timeout_ms, int64_t(24) * 3600 * 1000 * 365)));
+        nosql_txn* h = txnPool().take();
+        h->txn = std::move(t);
+        *out = h;
         return 0;
     });
 }
@@ -177,7 +222,10 @@ int nosql_txn_begin_write(nosql_env* env, int64_t timeout_ms, nosql_txn** out)
 int nosql_txn_begin_read(nosql_env* env, nosql_txn** out)
 {
     return guarded([&] {
-        *out = new nosql_txn{env->env.readTxn()};
+        nosql::Txn t = env->env.readTxn();
+        nosql_txn* h = txnPool().take();
+        h->txn = std::move(t);
+        *out = h;
         return 0;
     });
 }
@@ -185,7 +233,10 @@ int nosql_txn_begin_read(nosql_env* env, nosql_txn** out)
 int nosql_txn_nested(nosql_txn* parent, nosql_txn** out)
 {
     return guarded([&] {
-        *out = new nosql_txn{parent->txn.nested()};
+        nosql::Txn t = parent->txn.nested();
+        nosql_txn* h = txnPool().take();
+        h->txn = std::move(t);
+        *out = h;
         return 0;
     });
 }
@@ -198,7 +249,7 @@ int nosql_txn_commit(nosql_txn* txn)
         txn->txn.commit();
         return 0;
     });
-    delete txn;
+    txnPool().give(txn);
     return rc;
 }
 
@@ -210,7 +261,7 @@ void nosql_txn_abort(nosql_txn* txn)
         txn->txn.abort();
     } catch (...) {
     }
-    delete txn;
+    txnPool().give(txn);
 }
 
 uint64_t nosql_txn_id(nosql_txn* txn) { return txn->txn.id(); }
@@ -249,12 +300,16 @@ int nosql_txn_list_dbs(nosql_txn* txn, const char** names, size_t* len, size_t* 
 int nosql_db_open(nosql_txn* txn, const char* name, size_t n, uint32_t flags, nosql_db** out)
 {
     return guarded([&] {
-        *out = new nosql_db{name ? txn->txn.db(slice(name, n), static_cast<nosql::DbFlags>(flags)) : txn->txn.mainDb()};
+        nosql::Db d = name ? txn->txn.db(slice(name, n), static_cast<nosql::DbFlags>(flags))
+                           : txn->txn.mainDb();
+        nosql_db* h = dbPool().take();
+        h->db = std::move(d);
+        *out = h;
         return 0;
     });
 }
 
-void nosql_db_free(nosql_db* db) { delete db; }
+void nosql_db_free(nosql_db* db) { dbPool().give(db); }
 
 int nosql_db_get(nosql_db* db, const void* key, size_t kl, const void** value, size_t* vl)
 {
@@ -334,16 +389,26 @@ int nosql_db_stats(nosql_db* db, nosql_tree_stats* out)
 int nosql_cursor_open(nosql_db* db, nosql_cursor** out)
 {
     return guarded([&] {
-        *out = new nosql_cursor{db->db.cursor()};
+        nosql::Cursor c = db->db.cursor();
+        nosql_cursor* h = cursorHandlePool().take();
+        h->cursor = std::move(c);
+        *out = h;
         return 0;
     });
 }
 
-void nosql_cursor_free(nosql_cursor* c) { delete c; }
+void nosql_cursor_free(nosql_cursor* c) { cursorHandlePool().give(c); }
 
 int nosql_cursor_first(nosql_cursor* c, const void** k, size_t* kl, const void** v, size_t* vl)
 {
-    return guarded([&] { return entry(c->cursor, c->cursor.first(), k, kl, v, vl); });
+    return guarded([&] {
+        nosql::Slice ks, vs;
+        if (!c->cursor.first(ks, vs))
+            return 1;
+        give(ks, k, kl);
+        give(vs, v, vl);
+        return 0;
+    });
 }
 int nosql_cursor_last(nosql_cursor* c, const void** k, size_t* kl, const void** v, size_t* vl)
 {
@@ -351,7 +416,14 @@ int nosql_cursor_last(nosql_cursor* c, const void** k, size_t* kl, const void** 
 }
 int nosql_cursor_next(nosql_cursor* c, const void** k, size_t* kl, const void** v, size_t* vl)
 {
-    return guarded([&] { return entry(c->cursor, c->cursor.next(), k, kl, v, vl); });
+    return guarded([&] {
+        nosql::Slice ks, vs;
+        if (!c->cursor.next(ks, vs))
+            return 1;
+        give(ks, k, kl);
+        give(vs, v, vl);
+        return 0;
+    });
 }
 int nosql_cursor_prev(nosql_cursor* c, const void** k, size_t* kl, const void** v, size_t* vl)
 {
@@ -359,15 +431,23 @@ int nosql_cursor_prev(nosql_cursor* c, const void** k, size_t* kl, const void** 
 }
 int nosql_cursor_seek(nosql_cursor* c, const void* key, size_t len, const void** k, size_t* kl, const void** v, size_t* vl)
 {
-    return guarded([&] { return entry(c->cursor, c->cursor.seek(slice(key, len)), k, kl, v, vl); });
+    return guarded([&] {
+        nosql::Slice ks, vs;
+        if (!c->cursor.seek(slice(key, len), ks, vs))
+            return 1;
+        give(ks, k, kl);
+        give(vs, v, vl);
+        return 0;
+    });
 }
 
 int nosql_cursor_seek_exact(nosql_cursor* c, const void* key, size_t len, const void** v, size_t* vl)
 {
     return guarded([&] {
-        if (!c->cursor.seekExact(slice(key, len)))
+        nosql::Slice vs;
+        if (!c->cursor.seekExact(slice(key, len), vs))
             return 1;
-        give(c->cursor.value(), v, vl);
+        give(vs, v, vl);
         return 0;
     });
 }

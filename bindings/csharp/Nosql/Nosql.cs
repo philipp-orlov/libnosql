@@ -1,8 +1,30 @@
 // Copyright (c) 2026 Philipp Orlov
 
+using System.Buffers;
 using System.Text;
 
 namespace Nosql;
+
+internal static class Utf8Scratch
+{
+    internal const int StackLimit = 256;
+
+    internal static int Encode(string s, Span<byte> stack, out byte[]? rented, out ReadOnlySpan<byte> utf8)
+    {
+        int max = Encoding.UTF8.GetMaxByteCount(s.Length);
+        if (max <= stack.Length)
+        {
+            rented = null;
+            int n = Encoding.UTF8.GetBytes(s, stack);
+            utf8 = stack[..n];
+            return n;
+        }
+        rented = ArrayPool<byte>.Shared.Rent(max);
+        int written = Encoding.UTF8.GetBytes(s, rented);
+        utf8 = rented.AsSpan(0, written);
+        return written;
+    }
+}
 
 public enum ErrorCode
 {
@@ -139,24 +161,48 @@ public sealed unsafe class Txn : IDisposable
             Native.Check(Native.nosql_db_open(Handle, null, 0, (uint)flags, out var main));
             return new Database(main);
         }
-        var bytes = Encoding.UTF8.GetBytes(name);
-        fixed (byte* p = bytes)
+        Span<byte> stack = stackalloc byte[Utf8Scratch.StackLimit];
+        Utf8Scratch.Encode(name, stack, out var rented, out var bytes);
+        try
         {
-            Native.Check(Native.nosql_db_open(Handle, p, (nuint)bytes.Length, (uint)flags, out var h));
-            return new Database(h);
+            fixed (byte* p = bytes)
+            {
+                Native.Check(Native.nosql_db_open(Handle, p, (nuint)bytes.Length, (uint)flags, out var h));
+                return new Database(h);
+            }
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
     public bool HasDb(string name)
     {
-        var bytes = Encoding.UTF8.GetBytes(name);
-        fixed (byte* p = bytes) return Native.Check(Native.nosql_txn_has_db(Handle, p, (nuint)bytes.Length)) != 0;
+        Span<byte> stack = stackalloc byte[Utf8Scratch.StackLimit];
+        Utf8Scratch.Encode(name, stack, out var rented, out var bytes);
+        try
+        {
+            fixed (byte* p = bytes) return Native.Check(Native.nosql_txn_has_db(Handle, p, (nuint)bytes.Length)) != 0;
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     public void DropDb(string name)
     {
-        var bytes = Encoding.UTF8.GetBytes(name);
-        fixed (byte* p = bytes) Native.Check(Native.nosql_txn_drop_db(Handle, p, (nuint)bytes.Length));
+        Span<byte> stack = stackalloc byte[Utf8Scratch.StackLimit];
+        Utf8Scratch.Encode(name, stack, out var rented, out var bytes);
+        try
+        {
+            fixed (byte* p = bytes) Native.Check(Native.nosql_txn_drop_db(Handle, p, (nuint)bytes.Length));
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     public IReadOnlyList<string> ListDbs()
@@ -210,7 +256,19 @@ public sealed unsafe class Database : IDisposable
     }
 
     public byte[]? Get(ReadOnlySpan<byte> key) => TryGet(key, out var v) ? v.ToArray() : null;
-    public string? GetString(string key) => TryGet(Encoding.UTF8.GetBytes(key), out var v) ? Encoding.UTF8.GetString(v) : null;
+    public string? GetString(string key)
+    {
+        Span<byte> stack = stackalloc byte[Utf8Scratch.StackLimit];
+        Utf8Scratch.Encode(key, stack, out var rented, out var bytes);
+        try
+        {
+            return TryGet(bytes, out var v) ? Encoding.UTF8.GetString(v) : null;
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
     public bool Contains(ReadOnlySpan<byte> key) => TryGet(key, out _);
 
     /// <summary>Stores the pair; false only when the mode refused (InsertUnique found it, UpdateOnly did not).</summary>
@@ -221,7 +279,22 @@ public sealed unsafe class Database : IDisposable
             return Native.Check(Native.nosql_db_put(Handle, k, (nuint)key.Length, v, (nuint)value.Length, (int)mode)) == 0;
     }
 
-    public bool Put(string key, string value, PutMode mode = PutMode.Upsert) => Put(Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(value), mode);
+    public bool Put(string key, string value, PutMode mode = PutMode.Upsert)
+    {
+        Span<byte> kStack = stackalloc byte[Utf8Scratch.StackLimit];
+        Span<byte> vStack = stackalloc byte[Utf8Scratch.StackLimit];
+        Utf8Scratch.Encode(key, kStack, out var kRented, out var kBytes);
+        Utf8Scratch.Encode(value, vStack, out var vRented, out var vBytes);
+        try
+        {
+            return Put(kBytes, vBytes, mode);
+        }
+        finally
+        {
+            if (vRented != null) ArrayPool<byte>.Shared.Return(vRented);
+            if (kRented != null) ArrayPool<byte>.Shared.Return(kRented);
+        }
+    }
 
     /// <summary>Makes room for a value of the given size and returns it to be filled in place, until the next call on the transaction.</summary>
     public Span<byte> Reserve(ReadOnlySpan<byte> key, int size, PutMode mode = PutMode.Upsert)
@@ -238,7 +311,19 @@ public sealed unsafe class Database : IDisposable
         fixed (byte* k = key) return Native.Check(Native.nosql_db_erase(Handle, k, (nuint)key.Length)) == 0;
     }
 
-    public bool Erase(string key) => Erase(Encoding.UTF8.GetBytes(key));
+    public bool Erase(string key)
+    {
+        Span<byte> stack = stackalloc byte[Utf8Scratch.StackLimit];
+        Utf8Scratch.Encode(key, stack, out var rented, out var bytes);
+        try
+        {
+            return Erase(bytes);
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
 
     public void Clear() => Native.Check(Native.nosql_db_clear(Handle));
     public void Drop() => Native.Check(Native.nosql_db_drop(Handle));

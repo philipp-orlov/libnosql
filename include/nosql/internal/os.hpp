@@ -58,6 +58,9 @@ void* allocPage(std::size_t size);
 void freePage(void*) noexcept;
 void* mapMemory(std::size_t bytes);
 void unmapMemory(void* p, std::size_t bytes) noexcept;
+void* mapSparseMemory(std::size_t bytes, std::size_t& mappedBytes);
+void unmapSparseMemory(void* p, std::size_t mappedBytes) noexcept;
 void discardMemory(void* p, std::size_t bytes) noexcept;
+void adviseNoHuge(void* p, std::size_t bytes) noexcept;
 
 }  // namespace nosql::internal::os

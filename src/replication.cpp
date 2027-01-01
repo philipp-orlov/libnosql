@@ -129,12 +129,20 @@ BundleHeader readHeader(os::FileHandle fd, const std::filesystem::path& what, st
     return h;
 }
 
-BundleScan scanBundle(os::FileHandle fd, const std::filesystem::path& what)
+struct MappedBundle
 {
-    const std::uint64_t bytes = os::fileSize(fd);
+    os::Mapping m;
+    explicit MappedBundle(os::Mapping map) noexcept : m(map) {}
+    ~MappedBundle() { os::unmap(m); }
+};
+
+BundleScan scanBundle(os::FileHandle fd, const std::filesystem::path& what,
+                      const os::Mapping& mapped)
+{
+    const std::uint64_t bytes = mapped.size;
     BundleScan s;
     s.header = readHeader(fd, what, bytes);
-    os::readAt(fd, sizeof(BundleHeader), &s.identity, sizeof s.identity);
+    std::memcpy(&s.identity, mapped.base + sizeof(BundleHeader), sizeof s.identity);
     const std::uint64_t payloadEnd = bytes - sizeof(Meta);
     const std::uint64_t payloadStart = sizeof(BundleHeader) + sizeof(internal::BundleIdentity);
     const std::uint64_t recordBytes = sizeof(PageRecord) + s.header.pageSize;
@@ -143,7 +151,7 @@ BundleScan scanBundle(os::FileHandle fd, const std::filesystem::path& what)
         s.header.targetTxnid <= s.header.baseTxnid)
         throw Error(ErrorCode::Corrupted, "invalid bundle size or transaction range");
 
-    os::readAt(fd, payloadEnd, &s.target, sizeof s.target);
+    std::memcpy(&s.target, mapped.base + payloadEnd, sizeof s.target);
     if (!metaValid(s.target, s.header.pageSize) || s.target.txnid != s.header.targetTxnid ||
         s.target.storeId != s.identity.storeId || s.target.commitId == internal::Identity{})
         throw Error(ErrorCode::Corrupted, "bundle target meta failed validation: " + what.string());
@@ -152,7 +160,6 @@ BundleScan scanBundle(os::FileHandle fd, const std::filesystem::path& what)
         s.target.lastPgno > internal::kMaxPgno)
         throw Error(ErrorCode::Corrupted, "invalid bundle target geometry");
 
-    std::vector<std::byte> image(s.header.pageSize);
     BundleHeader checkedHeader = s.header;
     checkedHeader.payloadChecksum = 0;
     Checksum64 checksum;
@@ -164,7 +171,7 @@ BundleScan scanBundle(os::FileHandle fd, const std::filesystem::path& what)
         PageRecord rec{};
         if (off + sizeof rec > payloadEnd)
             throw Error(ErrorCode::Corrupted, "truncated bundle: " + what.string());
-        os::readAt(fd, off, &rec, sizeof rec);
+        std::memcpy(&rec, mapped.base + off, sizeof rec);
         if (rec.byteLength != s.header.pageSize || rec.reserved != 0)
             throw Error(ErrorCode::Corrupted, "bad page record length in " + what.string());
         if (off + sizeof rec + rec.byteLength > payloadEnd)
@@ -175,12 +182,12 @@ BundleScan scanBundle(os::FileHandle fd, const std::filesystem::path& what)
             rec.pgno <= previous)
             throw Error(ErrorCode::Corrupted,
                         "bundle page " + std::to_string(rec.pgno) + " out of range");
-        os::readAt(fd, off + sizeof rec, image.data(), image.size());
-        if (checksum64(image.data(), image.size()) != rec.checksum)
+        const std::byte* image = mapped.base + off + sizeof rec;
+        if (checksum64(image, rec.byteLength) != rec.checksum)
             throw Error(ErrorCode::Corrupted,
                         "bundle page " + std::to_string(rec.pgno) + " failed its checksum");
         checksum.update(&rec, sizeof rec);
-        checksum.update(image.data(), image.size());
+        checksum.update(image, rec.byteLength);
         previous = rec.pgno;
         off += sizeof rec + rec.byteLength;
     }
@@ -279,7 +286,11 @@ BundleInfo inspectBundle(const std::filesystem::path& bundle)
 Checkpoint applyBundle(const std::filesystem::path& store, const std::filesystem::path& bundle)
 {
     const os::File bundleFile(os::openFile(bundle, true, false, false));
-    const BundleScan scan = scanBundle(bundleFile, bundle);
+    const std::uint64_t bundleBytes = os::fileSize(bundleFile);
+    if (bundleBytes < sizeof(BundleHeader) + sizeof(internal::BundleIdentity) + sizeof(Meta))
+        throw Error(ErrorCode::Corrupted, "truncated bundle: " + bundle.string());
+    const MappedBundle mapped(os::mapFile(bundleFile, std::size_t(bundleBytes), false));
+    const BundleScan scan = scanBundle(bundleFile, bundle, mapped.m);
 
     // Exclusive: this is also what enforces "the store must not be open".
     os::File storeFile(os::openFile(store, false, false, false, true, true));
@@ -308,7 +319,6 @@ Checkpoint applyBundle(const std::filesystem::path& store, const std::filesystem
     replacement.copyFrom(storeFile);
     os::resizeFile(replacement.fd(), scan.target.fileSize);
 
-    std::vector<std::byte> image(ps);
     BundleHeader checked = scan.header;
     checked.payloadChecksum = 0;
     Checksum64 checksum;
@@ -318,14 +328,14 @@ Checkpoint applyBundle(const std::filesystem::path& store, const std::filesystem
     PageNo previous = 1;
     for (std::uint64_t index = 0; index < scan.header.pageCount; ++index) {
         PageRecord record{};
-        os::readAt(bundleFile, offset, &record, sizeof record);
-        os::readAt(bundleFile, offset + sizeof record, image.data(), image.size());
+        std::memcpy(&record, mapped.m.base + offset, sizeof record);
+        const std::byte* image = mapped.m.base + offset + sizeof record;
         if (record.pgno <= previous || record.pgno > scan.target.lastPgno || record.byteLength != ps ||
-            record.reserved != 0 || checksum64(image.data(), image.size()) != record.checksum)
+            record.reserved != 0 || checksum64(image, ps) != record.checksum)
             throw Error(ErrorCode::Corrupted, "bundle changed during apply");
         checksum.update(&record, sizeof record);
-        checksum.update(image.data(), image.size());
-        os::writeAt(replacement.fd(), std::uint64_t(record.pgno) * ps, image.data(), image.size());
+        checksum.update(image, ps);
+        os::writeAt(replacement.fd(), std::uint64_t(record.pgno) * ps, image, ps);
         previous = record.pgno;
         offset += sizeof record + ps;
     }

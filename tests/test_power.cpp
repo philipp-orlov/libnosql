@@ -21,7 +21,9 @@
 #include <set>
 
 #include "nosql/nosql.hpp"
+#ifdef NOSQL_HAS_REPLICATION
 #include "nosql/replication.hpp"
+#endif
 #include "nosql/internal/core.hpp"
 #include "nosql/internal/os.hpp"
 #include "tests/power_model.hpp"
@@ -398,9 +400,12 @@ TEST(sealedMetasAreOnlyAsGoodAsTheirManifestCheck)
 TEST(replacementsAreFlushedBeforeTheirRename)
 {
     tst::Scratch scratch("power-replace");
-    const auto store = scratch.file(), ship = scratch.file("ship");
-    const auto replica = scratch.file("replica.db"), bundle = scratch.file("delta.bundle");
+    const auto store = scratch.file();
     State expect;
+    std::uint64_t txnid = 0;
+#ifdef NOSQL_HAS_REPLICATION
+    const auto ship = scratch.file("ship");
+    const auto replica = scratch.file("replica.db"), bundle = scratch.file("delta.bundle");
     Checkpoint primary{};
     {
         Env env =
@@ -427,8 +432,15 @@ TEST(replacementsAreFlushedBeforeTheirRename)
         CHECK_EQ(watch.unflushed(), std::size_t(0));
         CHECK_EQ(at, primary);
     }
-    std::uint64_t txnid = 0;
     CHECK(contentsOf(replica, txnid) == expect);
+#else
+    {
+        Env env = Env::configure().pageSize(kPage).sync(Durability::NoMetaSync).open(store);
+        for (int round = 0; round < 12; ++round)
+            step(env, round, expect);
+        env.sync();
+    }
+#endif
 
     {
         ReplaceWatcher watch;

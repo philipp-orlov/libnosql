@@ -25,68 +25,82 @@ MqWriter::~MqWriter()
         thread_.join();
 }
 
-std::uint64_t MqWriter::submit(std::string body, std::string correlationId, bool external)
+std::uint64_t MqWriter::submit(Slice body, std::string_view correlationId, bool external)
 {
-    auto item = std::make_shared<Item>();
-    item->body = std::move(body);
-    item->correlationId = std::move(correlationId);
-    item->external = external;
+    Item item;
+    item.body = body;
+    item.correlationId = correlationId;
+    item.external = external;
 
     {
         std::unique_lock<std::mutex> lk(mtx_);
         if (stop_)
             throw Error(ErrorCode::BadTransaction, "queue writer is shutting down");
-        const auto bytes = item->body.size() + item->correlationId.size();
+        const auto bytes = item.body.size() + item.correlationId.size();
         if (bytes > byteLimit_ || pendingBytes_ > byteLimit_ - bytes)
             throw Error(ErrorCode::Busy, "queue intake byte limit exceeded");
-        intake_.push_back(item);
+        if (tail_)
+            tail_->next = &item;
+        else
+            head_ = &item;
+        tail_ = &item;
+        ++intakeCount_;
         pendingBytes_ += bytes;
         work_.notify_one();
-        finished_.wait(lk, [&] { return item->done; });
+        item.cv.wait(lk, [&] { return item.done; });
     }
-    if (item->err)
-        std::rethrow_exception(item->err);
-    return item->sequence;
+    if (item.err)
+        std::rethrow_exception(item.err);
+    return item.sequence;
 }
 
 void MqWriter::run()
 {
-    std::vector<std::shared_ptr<Item>> batch;
+    std::vector<Item*> batch;
+    batch.reserve(maxBatch_);
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(mtx_);
-            work_.wait(lk, [&] { return stop_ || !intake_.empty(); });
-            if (intake_.empty()) {
+            work_.wait(lk, [&] { return stop_ || head_ != nullptr; });
+            if (!head_) {
                 if (stop_)
                     return;
                 continue;
             }
             // Linger only while the batch is still small and more may be
             // coming; a full batch or a shutdown goes straight out.
-            if (intake_.size() < maxBatch_ && !stop_ && linger_.count() > 0)
-                work_.wait_for(lk, linger_, [&] { return stop_ || intake_.size() >= maxBatch_; });
+            if (intakeCount_ < maxBatch_ && !stop_ && linger_.count() > 0)
+                work_.wait_for(lk, linger_, [&] { return stop_ || intakeCount_ >= maxBatch_; });
 
-            const std::size_t take = std::min(maxBatch_, intake_.size());
-            batch.assign(intake_.begin(), intake_.begin() + std::ptrdiff_t(take));
-            intake_.erase(intake_.begin(), intake_.begin() + std::ptrdiff_t(take));
+            const std::size_t take = std::min(maxBatch_, intakeCount_);
+            batch.clear();
+            for (std::size_t i = 0; i < take; ++i) {
+                Item* cur = head_;
+                head_ = cur->next;
+                cur->next = nullptr;
+                batch.push_back(cur);
+            }
+            if (!head_)
+                tail_ = nullptr;
+            intakeCount_ -= take;
         }
 
         std::exception_ptr err;
         try {
-            commit_(batch);
+            commit_(batch.data(), batch.size());
         } catch (...) {
             err = std::current_exception();
         }
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            for (auto& item : batch) {
+            for (Item* item : batch) {
                 pendingBytes_ -= item->body.size() + item->correlationId.size();
                 item->err = err;
                 item->done = true;
+                item->cv.notify_one();
             }
         }
-        finished_.notify_all();
         batch.clear();
     }
 }

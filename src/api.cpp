@@ -120,11 +120,24 @@ struct CursorPool
         c->top = -1;
         c->positioned = false;
         c->seqSeen = 0;
-        c->anchor.clear();
         c->allowSubdb = false;
         c->track = false;
         c->hintMisses = 0;
         c->hintSkip = 0;
+        c->pathMisses = 0;
+        c->pathSkip = 0;
+        c->rangeFlags = 0;
+        constexpr std::size_t kMaxCursorBuf = 4096;
+        const auto trimBuf = [](std::vector<std::byte>& b) {
+            b.clear();
+            if (b.capacity() > kMaxCursorBuf)
+                std::vector<std::byte>().swap(b);
+        };
+        trimBuf(c->anchor);
+        trimBuf(c->anchorSpare);
+        trimBuf(c->erasedKey);
+        trimBuf(c->keyBuf);
+        trimBuf(c->rangeBuf);
         if (count < kCap)
             items[count++] = c;
         else
@@ -148,18 +161,19 @@ void releaseCursor(CursorImpl* c) noexcept
 /// to know (see TxnImpl::occTrack).
 void noteWrite(TxnImpl* t, unsigned dbi, Slice key)
 {
-    if (!t->occTrack || t->occUnknown)
+    WriterState& ws = *t->w;
+    if (!ws.occTrack || ws.occUnknown)
         return;
-    if (t->occWritten.size() >= TxnImpl::kOccTrackLimit) {
-        t->occUnknown = true;  // too many to list: conflict like an untracked commit
-        t->occWritten.clear();
+    if (ws.occWritten.size() >= WriterState::kOccTrackLimit) {
+        ws.occUnknown = true;  // too many to list: conflict like an untracked commit
+        ws.occWritten.clear();
         return;
     }
     const std::string& name = t->dbs[dbi].name;
-    t->occWritten.push_back(occKey(name, key.view()));
-    if (dbi != t->occLastDbi) {  // once per run of writes to one sub-database
-        t->occWritten.push_back(occDbKey(name));
-        t->occLastDbi = dbi;
+    ws.occWritten.push_back(occKey(name, key.view()));
+    if (dbi != ws.occLastDbi) {  // once per run of writes to one sub-database
+        ws.occWritten.push_back(occDbKey(name));
+        ws.occLastDbi = dbi;
     }
 }
 
@@ -167,8 +181,8 @@ void noteWrite(TxnImpl* t, unsigned dbi, Slice key)
 /// optimistic transaction that began before it.
 void noteUnknown(TxnImpl* t) noexcept
 {
-    if (t->occTrack)
-        t->occUnknown = true;
+    if (t->w->occTrack)
+        t->w->occUnknown = true;
 }
 
 void dropNamed(TxnImpl* t, unsigned dbi)
@@ -248,45 +262,48 @@ Txn Env::beginWriter()
             t = e->acquireTxnLocked();
             t->env = e;
             t->readOnly = false;
+            t->w = e->acquireWriterState();
+            WriterState& ws = *t->w;
             t->loadSnapshot(e->writerMeta, e->region);
             // Under mtx, which every optimistic snapshot is taken under too.
-            t->occTrack = e->occActive.load(std::memory_order_relaxed) != 0;
-            t->oldest = e->oldestSnapshot();
-            t->readersOldest = t->oldest;
-            t->exemptEpoch = 0;
-            t->inlineExempt = false;
-            t->inlineOursExempt = false;
+            ws.occTrack = e->occActive.load(std::memory_order_relaxed) != 0;
+            ws.oldest = e->oldestSnapshot();
+            ws.readersOldest = ws.oldest;
+            ws.exemptEpoch = 0;
+            ws.inlineExempt = false;
+            ws.inlineOursExempt = false;
             if (e->deferredMeta()) {
                 const TxnId newest = e->writerMeta.txnid;
                 const EnvImpl::LiveReaders live = e->liveReaders();
-                t->readersOldest = live.count ? std::min<TxnId>(live.oldest, newest) : newest;
-                t->exemptEpoch = std::min<TxnId>(e->durableTxn, newest);
+                ws.readersOldest = live.count ? std::min<TxnId>(live.oldest, newest) : newest;
+                ws.exemptEpoch = std::min<TxnId>(e->durableTxn, newest);
                 // A sync beside us is still making a newer commit durable: its pages stay put.
                 if (e->syncTarget > e->durableTxn)
-                    t->readersOldest = t->oldest;
-                t->inlineExempt = e->inlineExemptTxn != 0 && e->writerMeta.inlineCount != 0 &&
+                    ws.readersOldest = ws.oldest;
+                ws.inlineExempt = e->inlineExemptTxn != 0 && e->writerMeta.inlineCount != 0 &&
                                   e->inlineExemptTxn == e->writerMeta.inlineTxn &&
-                                  e->inlineExemptEpoch == t->exemptEpoch;
+                                  e->inlineExemptEpoch == ws.exemptEpoch;
             }
         }
+        WriterState& ws = *t->w;
         // Pages handed out under an older durable commit may be named by the
         // current one: start the record afresh (writer only, under writeMtx).
-        if (e->deferredMeta() && e->bornEpoch != t->exemptEpoch) {
-            std::fill(e->born.begin(), e->born.end(), 0);
-            e->bornEpoch = t->exemptEpoch;
+        if (e->deferredMeta() && e->bornEpoch != ws.exemptEpoch) {
+            e->clearBorn();
+            e->bornEpoch = ws.exemptEpoch;
         }
         // Pre-size the hot per-commit containers so a typical transaction fills
         // them without any incremental reallocation.
-        t->dirty.reserve(64);
-        t->pool.reserve(16);
-        t->owned.reserve(16);
-        t->loose.reserve(16);
+        ws.dirty.reserve(64);
+        ws.pool.reserve(16);
+        ws.owned.reserve(16);
+        ws.loose.reserve(16);
         t->txnid = t->meta.txnid + 1;
         // Writer only, like the bitmap above: where the last commit's scan of the free tree
         // found nothing more to take, if this transaction scans under the same bounds.
         const EnvImpl::ReclaimSkip& skip = e->reclaimSkip;
-        t->reclaimSkip = skip.valid && skip.commit == t->meta.commitId && skip.oldest == t->oldest &&
-                                 skip.epoch == t->exemptEpoch
+        ws.reclaimSkip = skip.valid && skip.commit == t->meta.commitId && skip.oldest == ws.oldest &&
+                                 skip.epoch == ws.exemptEpoch
                              ? skip.from
                              : TxnImpl::GcKey(0, 0);
     } catch (...) {
@@ -517,19 +534,21 @@ Txn Txn::nested()
     auto t = p->env->acquireTxn();
     t->env = p->env;
     t->parent = p;
-    t->savedRoots = p->root()->meta.roots;
     t->readOnly = false;
-    t->dirty.reserve(32);
-    t->pool.reserve(8);
-    t->owned.reserve(8);
-    t->loose.reserve(8);
+    t->w = p->env->acquireWriterState();
+    WriterState& ws = *t->w;
+    ws.savedRoots = p->root()->meta.roots;
+    ws.dirty.reserve(32);
+    ws.pool.reserve(8);
+    ws.owned.reserve(8);
+    ws.loose.reserve(8);
     t->txnid = p->txnid;
     t->region = p->region;
     t->meta = p->meta;
-    t->oldest = p->oldest;
+    ws.oldest = p->w->oldest;
     t->lastPgno = p->lastPgno;
     t->namedDbs = p->namedDbs;
-    t->occTrack = p->occTrack;
+    ws.occTrack = p->w->occTrack;
     t->copyDbs(p->dbs);
     for (DbSlot& d : t->dbs)
         d.dirty = 0;
@@ -620,7 +639,7 @@ Db Txn::db(Slice name, DbFlags flags)
                             : 0u));
         created = true;
         if (tr.flags & std::uint32_t(DbFlags::PrefixKeys))
-            t->prefixFormat = true;
+            t->w->prefixFormat = true;
     } else if (persist && (tr.flags & compared) != persist) {
         throw Error(ErrorCode::Incompatible,
                     "sub-database '" + name.string() + "' was created with different key flags");
@@ -809,25 +828,72 @@ Cursor Db::cursor() const
     return nosql::Cursor(c);
 }
 
+namespace {
+
+void packRangeBuf(CursorImpl& ci, Slice a, Slice b)
+{
+    const std::size_t need = a.size() + b.size();
+    auto& buf = ci.rangeBuf;
+    if (need > buf.capacity())
+        buf.reserve(std::max(need, buf.capacity() * 2));
+    buf.resize(need);
+    if (!a.empty())
+        std::memcpy(buf.data(), a.data(), a.size());
+    if (!b.empty())
+        std::memcpy(buf.data() + a.size(), b.data(), b.size());
+}
+
+}  // namespace
+
 Db::Range Db::all() const
 {
-    return Range(cursor(), std::nullopt, std::nullopt, std::nullopt);
+    Cursor c = cursor();
+    c.impl_->rangeLoLen = 0;
+    c.impl_->rangeHiLen = 0;
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 0;
+    return Range(std::move(c));
 }
 Db::Range Db::from(Slice lo) const
 {
-    return Range(cursor(), lo.string(), std::nullopt, std::nullopt);
+    Cursor c = cursor();
+    packRangeBuf(*c.impl_, lo, Slice());
+    c.impl_->rangeLoLen = std::uint32_t(lo.size());
+    c.impl_->rangeHiLen = 0;
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 1u;
+    return Range(std::move(c));
 }
 Db::Range Db::upto(Slice hi) const
 {
-    return Range(cursor(), std::nullopt, hi.string(), std::nullopt);
+    Cursor c = cursor();
+    packRangeBuf(*c.impl_, hi, Slice());
+    c.impl_->rangeLoLen = 0;
+    c.impl_->rangeHiLen = std::uint32_t(hi.size());
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 2u;
+    return Range(std::move(c));
 }
 Db::Range Db::between(Slice lo, Slice hi) const
 {
-    return Range(cursor(), lo.string(), hi.string(), std::nullopt);
+    Cursor c = cursor();
+    packRangeBuf(*c.impl_, lo, hi);
+    c.impl_->rangeLoLen = std::uint32_t(lo.size());
+    c.impl_->rangeHiLen = std::uint32_t(hi.size());
+    c.impl_->rangePfxLen = 0;
+    c.impl_->rangeFlags = 1u | 2u;
+    return Range(std::move(c));
 }
 Db::Range Db::prefix(Slice p) const
 {
-    return Range(cursor(), p.string(), std::nullopt, p.string());
+    Cursor c = cursor();
+    // Store `p` once: both the seek target and the prefix check share it.
+    packRangeBuf(*c.impl_, p, Slice());
+    c.impl_->rangeLoLen = std::uint32_t(p.size());
+    c.impl_->rangeHiLen = 0;
+    c.impl_->rangePfxLen = std::uint32_t(p.size());
+    c.impl_->rangeFlags = 1u | 4u;
+    return Range(std::move(c));
 }
 
 // --------------------------------------------------------------- cursor ---
@@ -1036,17 +1102,22 @@ bool Cursor::erase()
 namespace {
 
 /// Window test, honouring the sub-database's own key ordering.
-bool inside(CursorImpl& c, const std::optional<std::string>& hi,
-            const std::optional<std::string>& pfx)
+bool rangeInside(CursorImpl& c, Slice k)
 {
-    const Slice k = leafKeyAt(c, c.pg[c.top], c.idx[c.top]);
     // Under ReverseKey the keys that share a prefix in the tree's order, the
     // ones next to each other, are those that end the same.
-    if (pfx && !((c.tree().flags & std::uint32_t(DbFlags::ReverseKey)) ? k.endsWith(Slice(*pfx))
-                                                                       : k.startsWith(Slice(*pfx))))
-        return false;
-    if (hi && c.cmp()(k, Slice(*hi)) >= 0)
-        return false;
+    if (c.rangeFlags & 4u) {
+        const Slice pfx(c.rangeBuf.data(), c.rangePfxLen);
+        if (!((c.tree().flags & std::uint32_t(DbFlags::ReverseKey)) ? k.endsWith(pfx)
+                                                                    : k.startsWith(pfx)))
+            return false;
+    }
+    if (c.rangeFlags & 2u) {
+        const std::size_t off = (c.rangeFlags & 1u) ? c.rangeLoLen : 0;
+        const Slice hi(c.rangeBuf.data() + off, c.rangeHiLen);
+        if (c.cmp()(k, hi) >= 0)
+            return false;
+    }
     return true;
 }
 
@@ -1054,18 +1125,22 @@ bool inside(CursorImpl& c, const std::optional<std::string>& hi,
 
 bool Db::Range::rewind()
 {
-    const bool ok = lo_ ? cur_.seek(Slice(*lo_)) : cur_.first();
-    return ok && inside(*cur_.impl_, hi_, prefix_);
+    CursorImpl& ci = *cur_.impl_;
+    const bool ok = (ci.rangeFlags & 1u)
+                        ? cur_.seek(Slice(ci.rangeBuf.data(), ci.rangeLoLen), current_.key,
+                                    current_.value)
+                        : cur_.first(current_.key, current_.value);
+    return ok && rangeInside(ci, current_.key);
 }
 
 bool Db::Range::step()
 {
-    return cur_.next() && inside(*cur_.impl_, hi_, prefix_);
+    return cur_.next(current_.key, current_.value) && rangeInside(*cur_.impl_, current_.key);
 }
 
 Db::Range::Entry Db::Range::current() const
 {
-    return {cursorKey(*cur_.impl_), cursorValue(*cur_.impl_)};
+    return current_;
 }
 
 // --------------------------------------------------------------- shrink ---
@@ -1117,7 +1192,7 @@ std::uint64_t Env::shrinkWith(const std::chrono::milliseconds* timeout)
     {
         Txn txn = takeWriter();
         TxnImpl* t = txn.impl_.get();
-        t->maintenance = true;
+        t->w->maintenance = true;
         const std::vector<unsigned> dbis = treesOf(txn);
         absorbFreeList(t);
         std::uint64_t slack = 64 + (std::uint64_t(t->lastPgno) + 1) / freeChunkPages(ps);
@@ -1135,7 +1210,7 @@ std::uint64_t Env::shrinkWith(const std::chrono::milliseconds* timeout)
         sync(true);
         Txn txn = takeWriter();
         TxnImpl* t = txn.impl_.get();
-        t->maintenance = true;
+        t->w->maintenance = true;
         absorbFreeList(t);
         const std::uint64_t cut = cutFreeTail(t);
         txn.commit();
@@ -1150,13 +1225,13 @@ std::uint64_t Env::shrinkWith(const std::chrono::milliseconds* timeout)
     {
         Txn txn = takeWriter();
         TxnImpl* t = txn.impl_.get();
-        t->maintenance = true;
+        t->w->maintenance = true;
 #ifndef _WIN32
         {
             std::lock_guard<std::mutex> lk(e->mtx);
             e->shrinkLocked((std::uint64_t(t->lastPgno) + 1) * ps);
             if (t->region != e->region) {
-                t->seen.push_back(std::move(t->region));
+                t->w->seen.push_back(std::move(t->region));
                 t->region = e->region;
             }
         }

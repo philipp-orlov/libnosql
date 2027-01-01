@@ -190,6 +190,7 @@ BufferPool::Slab* BufferPool::newSlab(int c)
     slabs_.reserve(slabs_.size() + 1);  // the only step that can throw after mapping
     const std::size_t mapBytes = header + count * bufferBytes;
     auto* base = static_cast<std::byte*>(os::mapMemory(mapBytes));
+    os::adviseNoHuge(base, mapBytes);
 
     Slab* s = ::new (base) Slab;
     s->buffers = base + header;

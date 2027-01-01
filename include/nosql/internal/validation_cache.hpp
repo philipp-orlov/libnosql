@@ -49,7 +49,7 @@ public:
     ~ValidationCache()
     {
         if (words_)
-            os::unmapMemory(words_, wordCount_ * sizeof(std::uint64_t));
+            os::unmapSparseMemory(words_, mappedBytes_);
     }
 
     /// Sizes the bitmap for the pages `maxFileBytes` can hold, capped at
@@ -63,7 +63,7 @@ public:
         std::uint64_t words = (pages + 63) / 64;
         words = std::min<std::uint64_t>(words, kMaxBytes / sizeof(std::uint64_t));
         static_assert(sizeof(std::atomic<std::uint64_t>) == sizeof(std::uint64_t));
-        void* memory = os::mapMemory(std::size_t(words) * sizeof(std::uint64_t));
+        void* memory = os::mapSparseMemory(std::size_t(words) * sizeof(std::uint64_t), mappedBytes_);
         words_ = ::new (memory) std::atomic<std::uint64_t>[std::size_t(words)];
         wordCount_ = std::size_t(words);
         resetEveryNs_ = resetEvery.count();
@@ -166,6 +166,7 @@ private:
 
     std::atomic<std::uint64_t>* words_ = nullptr;
     std::size_t wordCount_ = 0;
+    std::size_t mappedBytes_ = 0;
     std::atomic<std::size_t> highWords_{0};  ///< words below this may have bits set
     std::int64_t resetEveryNs_ = 0;
     std::atomic<std::int64_t> lastResetNs_{0};

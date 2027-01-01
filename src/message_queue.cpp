@@ -38,13 +38,14 @@ using internal::kMqDeadHdr;
 using internal::kMqExternalBody;
 using internal::kMqLeaseHdr;
 using internal::mqDecode;
-using internal::mqEncode;
+using internal::mqEncodeInto;
+using internal::mqEncodeSize;
 using internal::MqRecord;
 using internal::mqUnwrap;
 using internal::mqLeaseDeadline;
 using internal::mqLeaseToken;
 using internal::mqSeqKey;
-using internal::mqWrapDead;
+using internal::mqWrapDeadInto;
 using internal::mqSetDeliveryCount;
 using internal::mqSetLeaseHeader;
 
@@ -138,8 +139,12 @@ struct MessageQueue::Impl
         r.correlationId = cid;
         r.body = body;
         // Strictly ascending, so this takes the dense bulk-load path rather
-        // than splitting the right-most leaf in half on every message.
-        tr.ready.put(Slice::ref(seqKey(seq)), mqEncode(r), PutMode::Append);
+        // than splitting the right-most leaf in half on every message. Encode
+        // directly into the reserved page slot with no intermediate string.
+        const std::size_t wireBytes = mqEncodeSize(r);
+        const WritableSlice slot =
+            tr.ready.reserve(Slice::ref(seqKey(seq)), wireBytes, PutMode::Append);
+        mqEncodeInto(slot.data(), r);
         return seq;
     }
 
@@ -197,7 +202,11 @@ struct MessageQueue::Impl
     void toDead(const MqTrees& tr, std::uint64_t seq, Slice wire, DeadReason why,
                 std::uint64_t at) const
     {
-        tr.dead.put(Slice::ref(seqKey(seq)), mqWrapDead(std::uint8_t(why), at, wire));
+        // Copy out first in case reserve() spills the page `wire` points into.
+        const Slice saved = stable(wire);
+        const WritableSlice slot =
+            tr.dead.reserve(Slice::ref(seqKey(seq)), kMqDeadHdr + saved.size());
+        mqWrapDeadInto(slot.data(), std::uint8_t(why), at, saved);
         tr.ready.erase(Slice::ref(seqKey(seq)));
     }
 
@@ -206,13 +215,14 @@ struct MessageQueue::Impl
     /// when nothing is returned: retiring the last message is a write.
     Receipt take(const MqTrees& tr, bool& changed)
     {
+        thread_local std::string lease;
         for (;;) {
             std::uint64_t seq = 0;
             // The lease value is the ready record verbatim behind a fixed header, so the record is
             // copied once, straight to where the lease wants it, and the only field that changes,
             // the delivery count, is patched in place. The buffer owns the bytes because the
             // tree writes below may move or free the page the cursor read them from.
-            std::string lease;
+            lease.clear();
             {
                 Cursor c = tr.ready.cursor();
                 if (!c.first())
@@ -257,6 +267,8 @@ struct MessageQueue::Impl
             out.token_ = token;
             out.queueId_ = queueId;
             out.env_ = env;
+            if (lease.capacity() > (256u << 10))
+                std::string().swap(lease);
             return out;
         }
     }
@@ -271,8 +283,10 @@ struct MessageQueue::Impl
         if (mqLeaseToken(*leased) != token)
             return false;
         if (deadLetter) {
-            tr.dead.put(Slice::ref(seqKey(seq)), mqWrapDead(std::uint8_t(DeadReason::Rejected), nowNanos(),
-                                                    wire));
+            const Slice saved = stable(wire);
+            const WritableSlice slot =
+                tr.dead.reserve(Slice::ref(seqKey(seq)), kMqDeadHdr + saved.size());
+            mqWrapDeadInto(slot.data(), std::uint8_t(DeadReason::Rejected), nowNanos(), saved);
         } else if (requeue) {
             // Back under its original sequence, so a message that keeps failing
             // cannot overtake fresh traffic on every retry.
@@ -367,13 +381,15 @@ MessageQueue MessageQueue::open(Env& env, Slice name, const Options& options)
     if (options.batch_) {
         Impl* raw = im.get();
         im->writer = std::make_unique<internal::MqWriter>(
-            [raw](const std::vector<std::shared_ptr<internal::MqWriter::Item>>& batch) {
+            [raw](internal::MqWriter::Item* const* batch, std::size_t count) {
                 raw->env->write([&](Txn& t) {
                     MqTrees tr = raw->open(t);
                     std::uint64_t seq = scalar(tr.meta, kNextSeq, 1);
-                    for (const auto& item : batch)
-                        item->sequence = raw->append(tr, seq++, Slice(item->body),
+                    for (std::size_t i = 0; i < count; ++i) {
+                        internal::MqWriter::Item* item = batch[i];
+                        item->sequence = raw->append(tr, seq++, item->body,
                                                      item->correlationId, item->external);
+                    }
                     setScalar(tr.meta, kNextSeq, seq);
                 });
             },
@@ -422,7 +438,7 @@ std::uint64_t MessageQueue::send(Slice body, std::string_view correlationId)
     const Slice stored = external ? Slice(blobKey) : body;
 
     if (im.writer)
-        return im.writer->submit(stored.string(), std::string(correlationId), external);
+        return im.writer->submit(stored, correlationId, external);
 
     return im.env->write([&](Txn& t) {
         MqTrees tr = im.open(t);
